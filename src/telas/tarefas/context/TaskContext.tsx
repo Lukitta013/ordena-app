@@ -43,6 +43,8 @@ export type AppTask = {
   location?: TaskLocation;
   recurrence?: Recurrence;
   archived?: boolean;
+  createdAt?: string;
+  completedAt?: string;
   updatedAt: string;
   syncPending: boolean;
 };
@@ -58,6 +60,22 @@ export type Template = {
   id: string;
   name: string;
   data: Pick<AppTask, "title" | "description" | "project" | "priority" | "effort" | "subtasks" | "tags" | "notes" | "location" | "recurrence">;
+};
+
+// Tempo registrado numa tarefa (US16): cada play → pause vira uma sessão
+export type TimeSession = { id: string; taskId: string; start: string; end: string };
+export type Timer = { taskId: string; start: string };
+// Metas pessoais (US24)
+export type Goal = { id: string; metric: "tarefas" | "horas"; period: "dia" | "semana"; target: number; project?: string };
+// Automações "se-então" (US26)
+export type RuleTrigger = "criar" | "concluir" | "atrasar";
+export type RuleAction = { kind: "prioridade" | "status" | "tag" | "categoria"; value: string };
+export type Rule = {
+  id: string; active: boolean; trigger: RuleTrigger;
+  project?: string; tag?: string;
+  action: RuleAction;
+  // tarefas em que a regra "atrasar" já rodou, para não repetir
+  fired?: string[];
 };
 
 // ── Helpers ───────────────────────────────────────────────────────
@@ -124,6 +142,63 @@ export function deriveQuadrant(priority: Priority, dueDate: string): Quadrant {
 }
 
 export const isDone = (t: AppTask) => t.status === "Concluída";
+// Quando foi concluída; tarefas antigas (sem completedAt) usam a última alteração
+export const completedAtOf = (t: AppTask) => t.completedAt ?? (isDone(t) ? t.updatedAt : undefined);
+
+// Minutos registrados (sessões fechadas + o cronômetro rodando, se for desta tarefa)
+export function minutesSpent(taskId: string, sessions: TimeSession[], timer: Timer | null, now = Date.now()) {
+  let ms = 0;
+  for (const s of sessions) if (s.taskId === taskId) ms += new Date(s.end).getTime() - new Date(s.start).getTime();
+  if (timer?.taskId === taskId) ms += now - new Date(timer.start).getTime();
+  return ms / 6e4;
+}
+
+// 96 → "1h36", 45 → "45m"
+export function fmtMinutes(min: number) {
+  const m = Math.round(min);
+  const h = Math.floor(m / 60);
+  return h ? `${h}h${m % 60 ? String(m % 60).padStart(2, "0") : ""}` : `${m}m`;
+}
+
+export const RULE_TRIGGERS: Record<RuleTrigger, string> = { criar: "Ao criar", concluir: "Ao concluir", atrasar: "Quando atrasar" };
+
+const ruleMatches = (r: Rule, t: AppTask) =>
+  r.active && (!r.project || t.project === r.project) && (!r.tag || (t.tags ?? []).includes(r.tag));
+
+// Aplica as regras ativas do gatilho; devolve a tarefa alterada e as regras que rodaram
+export function applyRules(rules: Rule[], trigger: RuleTrigger, task: AppTask): { task: AppTask; fired: Rule[] } {
+  const fired: Rule[] = [];
+  let t = task;
+  for (const r of rules) {
+    if (r.trigger !== trigger || !ruleMatches(r, t)) continue;
+    const { kind, value } = r.action;
+    if (kind === "prioridade") t = { ...t, priority: value as Priority, quadrant: deriveQuadrant(value as Priority, t.dueDate) };
+    else if (kind === "status") t = { ...t, status: value };
+    else if (kind === "categoria") t = { ...t, project: value };
+    else if (kind === "tag" && !(t.tags ?? []).includes(value)) t = { ...t, tags: [...(t.tags ?? []), value] };
+    fired.push(r);
+  }
+  return { task: t, fired };
+}
+
+export const describeRule = (r: Rule) => {
+  const cond = [r.project && `em ${r.project}`, r.tag && `com #${r.tag}`].filter(Boolean).join(" e ");
+  const act = r.action.kind === "prioridade" ? `prioridade ${r.action.value}`
+    : r.action.kind === "status" ? `status ${r.action.value}`
+    : r.action.kind === "categoria" ? `mover para ${r.action.value}` : `adicionar #${r.action.value}`;
+  return { when: `${RULE_TRIGGERS[r.trigger]} tarefa${cond ? ` ${cond}` : ""}`, then: act };
+};
+
+const DEFAULT_RULES: Rule[] = [
+  { id: "r1", active: true, trigger: "criar", tag: "prova", action: { kind: "prioridade", value: "Alta" } },
+  { id: "r2", active: false, trigger: "atrasar", action: { kind: "tag", value: "atrasada" } },
+  { id: "r3", active: false, trigger: "criar", project: "Trabalho", action: { kind: "status", value: "Em Andamento" } },
+];
+const DEFAULT_GOALS: Goal[] = [
+  { id: "g1", metric: "tarefas", period: "dia", target: 3 },
+  { id: "g2", metric: "horas", period: "dia", target: 4 },
+  { id: "g3", metric: "tarefas", period: "semana", target: 5, project: "Saúde" },
+];
 
 // Dependências ainda abertas; ids de tarefas excluídas são ignorados (assim o "Desfazer" não perde nada)
 export const blockersOf = (t: AppTask, all: AppTask[]) =>
@@ -392,6 +467,19 @@ type TaskCtx = {
   // Tarefa a abrir na tela Tarefas (toque numa notificação, por exemplo)
   focusTaskId: string | null;
   setFocusTaskId: (id: string | null) => void;
+  // US16: cronômetro e sessões de tempo
+  sessions: TimeSession[];
+  timer: Timer | null;
+  startTimer: (taskId: string) => void;
+  stopTimer: () => void;
+  addTime: (taskId: string, minutes: number) => void;
+  removeSession: (id: string) => void;
+  // US24
+  goals: Goal[];
+  setGoals: (g: Goal[]) => void;
+  // US26
+  rules: Rule[];
+  setRules: (r: Rule[]) => void;
 };
 
 const Ctx = createContext<TaskCtx | null>(null);
@@ -404,7 +492,13 @@ export function useTasks() {
 
 export function TaskProvider({ children }: { children: ReactNode }) {
   const [allTasks, setTasks] = useState<AppTask[]>(() => {
-    try { return JSON.parse(localStorage.getItem("ordena-tasks") ?? "") as AppTask[]; } catch { return SEED; }
+    let list: AppTask[];
+    try { list = JSON.parse(localStorage.getItem("ordena-tasks") ?? "") as AppTask[]; } catch { list = SEED; }
+    // Tarefas de antes da data de criação: usa o "Criou" do histórico ou a última alteração
+    const hist = load<Activity[]>("ordena-historico", []);
+    return list.map(t => t.createdAt ? t : {
+      ...t, createdAt: [...hist].reverse().find(h => h.action.startsWith("Criou") && h.title === t.title)?.at ?? t.updatedAt,
+    });
   });
   useEffect(() => { localStorage.setItem("ordena-tasks", JSON.stringify(allTasks)); }, [allTasks]);
   const tasks = useMemo(() => allTasks.filter(t => !t.archived), [allTasks]);
@@ -462,6 +556,70 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   useEffect(() => { localStorage.setItem("ordena-modelos", JSON.stringify(templates)); }, [templates]);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
 
+  // ── Tempo (US16) ──
+  const [sessions, setSessions] = useState<TimeSession[]>(() => load("ordena-tempo", []));
+  const [timer, setTimer] = useState<Timer | null>(() => load("ordena-cronometro", null));
+  useEffect(() => { localStorage.setItem("ordena-tempo", JSON.stringify(sessions)); }, [sessions]);
+  useEffect(() => { localStorage.setItem("ordena-cronometro", JSON.stringify(timer)); }, [timer]);
+  const timerRef = useRef(timer);
+  timerRef.current = timer;
+  const closeTimer = useCallback(() => {
+    const cur = timerRef.current;
+    if (!cur) return;
+    // Sessões de menos de 1 minuto não contam
+    if (Date.now() - new Date(cur.start).getTime() >= 6e4)
+      setSessions(prev => [...prev, { id: genId(), taskId: cur.taskId, start: cur.start, end: new Date().toISOString() }].slice(-2000));
+    timerRef.current = null;
+    setTimer(null);
+  }, []);
+  const startTimer = useCallback((taskId: string) => {
+    closeTimer();
+    const t = { taskId, start: new Date().toISOString() };
+    timerRef.current = t;
+    setTimer(t);
+  }, [closeTimer]);
+  const addTime = useCallback((taskId: string, minutes: number) => {
+    const end = new Date();
+    setSessions(prev => [...prev, { id: genId(), taskId, start: new Date(end.getTime() - minutes * 6e4).toISOString(), end: end.toISOString() }]);
+  }, []);
+  const removeSession = useCallback((id: string) => setSessions(prev => prev.filter(s => s.id !== id)), []);
+
+  // ── Metas (US24) e automações (US26) ──
+  const [goals, setGoals] = useState<Goal[]>(() => load("ordena-metas", DEFAULT_GOALS));
+  useEffect(() => { localStorage.setItem("ordena-metas", JSON.stringify(goals)); }, [goals]);
+  const [rules, setRules] = useState<Rule[]>(() => load("ordena-automacoes", DEFAULT_RULES));
+  useEffect(() => { localStorage.setItem("ordena-automacoes", JSON.stringify(rules)); }, [rules]);
+  const rulesRef = useRef(rules);
+  rulesRef.current = rules;
+
+  // "Quando atrasar": confere ao abrir e a cada minuto; cada regra roda uma vez por tarefa
+  useEffect(() => {
+    const check = () => {
+      const late = allRef.current.filter(t => !t.archived && isOverdue(t));
+      const pending = rulesRef.current.filter(r => r.active && r.trigger === "atrasar");
+      if (!late.length || !pending.length) return;
+      const changes = new Map<string, AppTask>();
+      const firedBy = new Map<string, string[]>();
+      for (const t of late) {
+        const rs = pending.filter(r => !r.fired?.includes(t.id));
+        if (!rs.length) continue;
+        const { task, fired } = applyRules(rs, "atrasar", t);
+        if (!fired.length) continue;
+        changes.set(t.id, task);
+        fired.forEach(r => firedBy.set(r.id, [...(firedBy.get(r.id) ?? []), t.id]));
+      }
+      if (!firedBy.size) return;
+      setRules(prev => prev.map(r => firedBy.has(r.id) ? { ...r, fired: [...(r.fired ?? []), ...firedBy.get(r.id)!].slice(-500) } : r));
+      if (changes.size) {
+        setTasks(prev => prev.map(t => changes.has(t.id) ? { ...changes.get(t.id)!, syncPending: true, updatedAt: new Date().toISOString() } : t));
+        changes.forEach(t => log("Automação", t.title));
+      }
+    };
+    check();
+    const iv = setInterval(check, 6e4);
+    return () => clearInterval(iv);
+  }, [log]);
+
   const saveTemplate = useCallback((t: AppTask, name: string) => {
     const { title, description, project, priority, effort, subtasks, tags, notes, location } = t;
     const { recurrence } = t;
@@ -475,10 +633,12 @@ export function TaskProvider({ children }: { children: ReactNode }) {
 
   const createTask = useCallback((data: Omit<AppTask, "id" | "updatedAt" | "syncPending">) => {
     const id = `task-${genId()}`;
-    const task: AppTask = { ...data, id, updatedAt: new Date().toISOString(), syncPending: true };
+    const now = new Date().toISOString();
+    const { task, fired } = applyRules(rulesRef.current, "criar", { ...data, id, createdAt: now, updatedAt: now, syncPending: true });
     setTasks(prev => [task, ...prev]);
-    showToast("✓ Tarefa criada");
+    showToast(fired.length ? `✓ Tarefa criada · ${fired.length} automação${fired.length > 1 ? "ões" : ""} aplicada${fired.length > 1 ? "s" : ""}` : "✓ Tarefa criada");
     log("Criou", task.title);
+    if (fired.length) log("Automação", task.title);
     return id;
   }, [showToast, log]);
 
@@ -496,10 +656,19 @@ export function TaskProvider({ children }: { children: ReactNode }) {
         ...old, id: `task-${genId()}`, status: "Pendente", dueDate, quadrant: deriveQuadrant(old.priority, dueDate),
         subtasks: freshCopy(old.subtasks), attachments: undefined, dependsOn: undefined,
         recurrence: rec.left === undefined ? rec : { ...rec, left: rec.left - 1 },
-        updatedAt: now, syncPending: true,
+        createdAt: now, completedAt: undefined, updatedAt: now, syncPending: true,
       };
     }
-    setTasks(prev => [...(next ? [next] : []), ...prev.map(t => t.id === id ? { ...t, ...patch, syncPending: true, updatedAt: now } : t)]);
+    const reopening = patch.status !== undefined && patch.status !== "Concluída" && isDone(old);
+    let merged: AppTask = { ...old, ...patch, syncPending: true, updatedAt: now };
+    if (concluding) merged.completedAt = now;
+    if (reopening) merged.completedAt = undefined;
+    let fired: Rule[] = [];
+    if (concluding) ({ task: merged, fired } = applyRules(rulesRef.current, "concluir", merged));
+    // Concluir para o cronômetro da tarefa
+    if (concluding && timerRef.current?.taskId === id) closeTimer();
+    setTasks(prev => [...(next ? [next] : []), ...prev.map(t => t.id === id ? merged : t)]);
+    if (fired.length) log("Automação", merged.title);
 
     const title = patch.title ?? old.title;
     if (concluding) log("Concluiu", title);
@@ -511,7 +680,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       showToast(`✓ Concluída. Próxima em ${new Date(next.dueDate).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })}`);
     } else if (patch.archived !== undefined) showToast(patch.archived ? "✓ Tarefa arquivada" : "✓ Tarefa de volta à lista");
     else showToast("✓ Alterações salvas");
-  }, [showToast, log]);
+  }, [showToast, log, closeTimer]);
 
   const deleteTask = useCallback((id: string) => {
     const task = allRef.current.find(t => t.id === id);
@@ -525,6 +694,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     const dueDate = toLocalInput(new Date(Date.now() + 7 * 864e5));
     const task: AppTask = {
       ...data, title, id: `task-${genId()}`, status: "Pendente", dueDate, attachments: undefined, dependsOn: undefined,
+      createdAt: new Date().toISOString(), completedAt: undefined,
       quadrant: deriveQuadrant(data.priority, dueDate), subtasks: freshCopy(data.subtasks),
       updatedAt: new Date().toISOString(), syncPending: true,
     };
@@ -597,6 +767,8 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       notify: showToast, duplicateTask,
       templates, saveTemplate, removeTemplate, createFromTemplate,
       focusTaskId, setFocusTaskId,
+      sessions, timer, startTimer, stopTimer: closeTimer, addTime, removeSession,
+      goals, setGoals, rules, setRules,
     }}>
       {children}
     </Ctx.Provider>

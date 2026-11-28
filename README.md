@@ -23,6 +23,10 @@ Autor: Lucas Inácio de Carvalho
 - **Calendário:** sincroniza as tarefas em aberto com o calendário do Android (e com o Google Calendar pela conta Google do aparelho) e transforma eventos do calendário em tarefas.
 - **Agenda:** calendário mensal com setas para voltar e avançar o mês; os dias com tarefa ficam marcados e tocar num dia lista as tarefas com prazo nele; tocar numa tarefa abre o detalhe.
 - **Análises:** números de concluídas, em aberto e atrasadas e o fechamento do dia, calculados a partir das suas tarefas. Os alertas de prazo ficam na Agenda.
+- **Produtividade:** gráficos por dia, semana e mês, comparativo com o período anterior, horas por categoria e projeção da data de conclusão pelo seu ritmo.
+- **Tempo e estimativas:** cronômetro em cada tarefa e calibração das estimativas pelo tempo real.
+- **Bem-estar:** carga do dia comparada à sua capacidade, sugestão do que adiar e pausas guiadas.
+- **Metas e automações:** metas diárias ou semanais com sequência, e regras "se-então" que agem sozinhas ao criar, concluir ou atrasar uma tarefa.
 
 ## Tecnologias
 
@@ -98,12 +102,12 @@ O backlog por entrega, como no documento do produto: Sprint 1 (AV1, 30%), Sprint
 
 | ID | História | Estado | No app |
 |----|----------|--------|--------|
-| US15 | Gráficos e relatórios de produtividade | 🟡 Parcial | Análises mostra concluídas, em aberto e atrasadas a partir das tarefas reais. Comparativos por período são demonstração. |
-| US16 | Registrar tempo gasto e calibrar estimativas | 🖼️ Demonstração | Análises › Tempo e Estimativas |
+| US15 | Gráficos e relatórios de produtividade | ✅ Implementado | Análises › Painel de Produtividade: concluídas e atrasadas por dia (7 dias), semana (6 semanas) ou mês (6 meses), horas registradas no cronômetro, concluídas por categoria e comparativo desta semana e deste mês com os anteriores. O relatório PDF traz o mesmo comparativo. |
+| US16 | Registrar tempo gasto e calibrar estimativas | ✅ Implementado | Cronômetro no detalhe da tarefa (iniciar, pausar, +15m/+30m) e em Análises › Tempo e Estimativas, que continua contando com o app fechado. Pelas tarefas concluídas com tempo registrado, o app mostra a precisão das estimativas, quantas vezes o real costuma passar do estimado (geral e por categoria) e sugere uma estimativa calibrada para a tarefa, com índice de complexidade e lista dos registros. Concluir a tarefa para o cronômetro. |
 | US17 | Cronograma (Gantt) das tarefas | ✅ Implementado | Projetos › Cronograma Gantt mostra as tarefas em aberto como barras de quando podem começar (hoje ou depois das dependências) até o prazo, com filtro por categoria, cadeado nas que esperam outra tarefa e contorno vermelho nas atrasadas. Tocar na barra abre a tarefa. |
-| US18 | Projeção da data de conclusão | 🟡 Parcial | Projetos › Projeções usa as tarefas restantes reais com um ritmo fixo. |
-| US22 | Sugestão de pausas e alerta de sobrecarga do dia | 🖼️ Demonstração | Análises › Bem-estar e Carga Diária |
-| US23 | Backup na nuvem e exportação em PDF | ✅ Implementado | Ajustes › Backup e Exportação gera um arquivo de backup (tarefas, categorias, status, modelos e histórico) que o Android oferece para salvar no Google Drive ou onde quiser, e restaura a partir dele. "Exportar relatório PDF" gera um PDF com resumo, atrasadas, tarefas em aberto por categoria e concluídas na semana. Anexos não entram no backup. |
-| US24 | Metas pessoais diárias | 🖼️ Demonstração | Análises › Metas Pessoais |
-| US26 | Automações com regras "se-então" | 🖼️ Demonstração | Ajustes › Automações |
-| US27 | Fechamento diário, plano do dia seguinte e checkpoints | 🟡 Parcial | Análises › Fechamento Diário usa as tarefas reais (feitas hoje, prazo amanhã, sugestão da mais rápida). Checkpoints são demonstração. |
+| US18 | Projeção da data de conclusão | ✅ Implementado | Projetos › Projeções calcula o ritmo pelas tarefas concluídas nos últimos 14 dias e prevê quando as abertas acabam, com burndown (real e previsto), horas de esforço restantes e previsão por categoria comparada com a data de fim dela (ou o último prazo), avisando quantos dias vai atrasar. |
+| US22 | Sugestão de pausas e alerta de sobrecarga do dia | ✅ Implementado | Análises › Bem-estar e Carga Diária soma o esforço do que vence hoje (e das atrasadas) contra a capacidade diária escolhida, sugere quais tarefas adiar para amanhã quando passa do limite e mostra a carga dos próximos 7 dias. Com 50 min seguidos de cronômetro (ou a capacidade do dia atingida), sugere uma pausa de 5, 10 ou 15 min com contagem e notificação no fim. |
+| US23 | Backup na nuvem e exportação em PDF | ✅ Implementado | Ajustes › Backup e Exportação gera um arquivo de backup (tarefas, categorias, status, modelos, histórico, tempo registrado, metas e automações) que o Android oferece para salvar no Google Drive ou onde quiser, e restaura a partir dele. "Exportar relatório PDF" gera um PDF com resumo, comparativo de produtividade, atrasadas, tarefas em aberto por categoria e concluídas na semana. Anexos não entram no backup. |
+| US24 | Metas pessoais diárias | ✅ Implementado | Análises › Metas Pessoais: criar e excluir metas de tarefas concluídas ou horas de foco, por dia ou por semana, de todas as categorias ou de uma só. Cada meta mostra o progresso atual, os últimos 7 dias (ou semanas) e a sequência em que foi batida. |
+| US26 | Automações com regras "se-então" | ✅ Implementado | Ajustes › Automações: regras com gatilho (ao criar, ao concluir, quando atrasar), condição opcional de categoria e tag, e ação (mudar prioridade, mudar status, mover de categoria, adicionar tag). Ligar, desligar, criar e excluir regras; as execuções ficam no histórico. "Quando atrasar" é conferido ao abrir o app e a cada minuto com ele aberto, uma vez por tarefa. |
+| US27 | Fechamento diário, plano do dia seguinte e checkpoints | ✅ Implementado | Análises › Fechamento Diário: o que foi concluído e as horas registradas hoje, plano de amanhã com a carga comparada à capacidade, atrasadas com "Para amanhã", a tarefa mais rápida com "Iniciar agora" (liga o cronômetro) e checkpoints de 25/50/75/100% das subtarefas distribuídos entre a criação e o prazo, mostrando se a tarefa está em dia. |

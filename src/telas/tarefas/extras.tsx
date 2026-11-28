@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Lock, Link2, X, CheckCircle2, Circle, StickyNote, Paperclip, Camera, Mic, Square, FileText, Trash2,
-  MapPin, LocateFixed, CalendarPlus, Unlock, Repeat,
+  MapPin, LocateFixed, CalendarPlus, Unlock, Repeat, Timer as TimerIcon, Play, Pause,
 } from "lucide-react";
 import { Geolocation } from "@capacitor/geolocation";
-import { useTasks, isDone, blockersOf, wouldCycle, nextDue, type AppTask, type Attachment, type Recurrence } from "./context/TaskContext";
+import {
+  useTasks, isDone, blockersOf, wouldCycle, nextDue, minutesSpent, fmtMinutes, parseEffort,
+  type AppTask, type Attachment, type Recurrence,
+} from "./context/TaskContext";
 import { genId } from "./utils/subtaskTree";
 import { saveBlob, getBlob, deleteBlob, openBlob } from "./utils/anexos";
 import { addToCalendarPrompt } from "../../nativo/calendario";
@@ -381,3 +384,51 @@ export function AttachmentsSection({ task }: { task: AppTask }) {
 // Ícone de check reaproveitado no cartão: concluída / aberta
 export const DoneIcon = ({ done, size = 20 }: { done: boolean; size?: number }) =>
   done ? <CheckCircle2 size={size} style={{ color: "var(--success)" }} /> : <Circle size={size} style={{ color: "var(--tertiary)" }} />;
+
+// ── Tempo gasto (US16) ────────────────────────────────────────────
+
+// Re-renderiza a cada "ms" enquanto "on" (para o cronômetro andar na tela)
+export function useTick(on: boolean, ms = 1000) {
+  const [, setN] = useState(0);
+  useEffect(() => {
+    if (!on) return;
+    const iv = setInterval(() => setN(n => n + 1), ms);
+    return () => clearInterval(iv);
+  }, [on, ms]);
+}
+
+export function TimeSection({ task }: { task: AppTask }) {
+  const { sessions, timer, startTimer, stopTimer, addTime } = useTasks();
+  const running = timer?.taskId === task.id;
+  useTick(running);
+  const spent = minutesSpent(task.id, sessions, timer);
+  const est = parseEffort(task.effort) * 60;
+  const pct = est ? Math.min(100, (spent / est) * 100) : 0;
+  const over = est > 0 && spent > est;
+
+  return (
+    <Section icon={TimerIcon} title="Tempo gasto">
+      <div className="flex items-center gap-2">
+        <button onClick={() => running ? stopTimer() : startTimer(task.id)} disabled={isDone(task) && !running}
+          className={`${chip} disabled:opacity-40`}
+          style={running ? { background: "var(--critical)", color: "#fff" } : { background: "var(--accent)", color: "#fff" }}>
+          {running ? <><Pause size={13} /> Pausar</> : <><Play size={13} /> Iniciar</>}
+        </button>
+        <p className="text-sm font-mono flex-1" style={{ color: over ? "var(--critical)" : "var(--text)" }}>
+          {fmtMinutes(spent)}{est > 0 && <span style={{ color: "var(--tertiary)" }}> / {task.effort}</span>}
+        </p>
+        {[15, 30].map(m => (
+          <button key={m} onClick={() => addTime(task.id, m)} className="text-[11px] px-2 py-1 rounded-lg" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>
+            +{m}m
+          </button>
+        ))}
+      </div>
+      {est > 0 && (
+        <div className="h-1.5 rounded-full overflow-hidden mt-2" style={{ background: "var(--sunken)" }}>
+          <div className="h-full rounded-full" style={{ width: `${pct}%`, background: over ? "var(--critical)" : "var(--success)" }} />
+        </div>
+      )}
+      {over && <p className="text-[11px] mt-1" style={{ color: "var(--critical)" }}>Já passou {fmtMinutes(spent - est)} do estimado.</p>}
+    </Section>
+  );
+}

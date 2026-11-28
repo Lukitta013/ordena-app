@@ -391,7 +391,7 @@ function ProjetosScreen({
       {/* Planning block */}
       <Block title="Planejamento">
         <SectionRow icon={Calendar} label="Cronograma Gantt" sub="Linhas do tempo e dependências" onPress={() => setSubPage("gantt")} />
-        <SectionRow icon={TrendingUp} label="Projeções" sub="Estimativas de conclusão" onPress={() => setSubPage("projecoes")} />
+        <SectionRow icon={TrendingUp} label="Projeções" sub="Data prevista pelo seu ritmo" onPress={() => setSubPage("projecoes")} />
       </Block>
 
       <Block title="Organização">
@@ -591,17 +591,17 @@ function AnalisesScreen({ theme }: { theme: "dark" | "light" }) {
           onClick={() => setSubPage("avancado")}
           className="w-full flex items-center justify-between px-4 py-3"
         >
-          <p className="text-[13px]" style={{ color: "var(--sub)" }}>Conclusões por dia e comparação mensal</p>
+          <p className="text-[13px]" style={{ color: "var(--sub)" }}>Comparativos por período, horas e categorias</p>
           <ChevronRight size={16} style={{ color: "var(--border)" }} />
         </button>
       </div>
 
       {/* Aprofundar block */}
       <Block title="Aprofundar">
-        <SectionRow icon={Clock} label="Tempo e Estimativas" sub="Calibração de esforço" onPress={() => setSubPage("tempo")} />
-        <SectionRow icon={Heart} label="Bem-estar e Carga Diária" sub="Burnout e pausas" onPress={() => setSubPage("bem-estar")} />
+        <SectionRow icon={Clock} label="Tempo e Estimativas" sub="Cronômetro e calibração de estimativas" onPress={() => setSubPage("tempo")} />
+        <SectionRow icon={Heart} label="Bem-estar e Carga Diária" sub="Carga do dia, sobrecarga e pausas" onPress={() => setSubPage("bem-estar")} />
         <SectionRow icon={Target} label="Metas Pessoais" sub="Progresso diário e semanal" onPress={() => setSubPage("metas")} />
-        <SectionRow icon={MoonIcon} label="Fechamento Diário" sub="Resumo do dia e plano D+1" onPress={() => setSubPage("fechamento")} />
+        <SectionRow icon={MoonIcon} label="Fechamento Diário" sub="Resumo do dia, plano D+1 e checkpoints" onPress={() => setSubPage("fechamento")} />
       </Block>
     </div>
   );
@@ -686,7 +686,7 @@ function AjustesScreen({
 
       {/* Aplicativo block */}
       <Block title="Aplicativo">
-        <SectionRow icon={Wrench} label="Automações" sub="Regras e gatilhos" onPress={() => setSubPage("automacoes")} />
+        <SectionRow icon={Wrench} label="Automações" sub="Regras se-então automáticas" onPress={() => setSubPage("automacoes")} />
         <SectionRow icon={HardDrive} label="Backup e Exportação" sub="Nuvem e relatório PDF" onPress={() => setSubPage("backup")} />
       </Block>
 

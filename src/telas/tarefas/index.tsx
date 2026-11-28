@@ -13,7 +13,7 @@ import {
 import { countLeaves, type AppSubtask } from "./utils/subtaskTree";
 import {
   DependenciesSection, BlockedNotice, LocationSection, CalendarButton, NotesSection, AttachmentsSection, DoneIcon,
-  RecurrenceSection,
+  RecurrenceSection, TimeSection,
 } from "./extras";
 import { fuzzyMatch } from "./utils/busca";
 
@@ -911,6 +911,7 @@ export function TaskDetailModal({ task, isDark, onClose }: { task: AppTask; isDa
 
           {!isEditing && (
             <>
+              <TimeSection task={task} />
               <RecurrenceSection task={task} />
               <DependenciesSection task={task} />
               <NotesSection task={task} />

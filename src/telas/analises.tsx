@@ -1,74 +1,223 @@
 import { useState, useEffect, useRef } from "react";
-import { Zap, Code2, Moon, Download, Target, X, Play, Pause, CheckCircle2, RefreshCw, Coffee, Lock, Upload } from "lucide-react";
+import { Download, Target, X, Play, Pause, CheckCircle2, RefreshCw, Coffee, Lock, Upload, Plus, Trash2, Code2, Flame, TrendingUp, TrendingDown } from "lucide-react";
 import { jsPDF } from "jspdf";
+import { Capacitor } from "@capacitor/core";
+import { LocalNotifications } from "@capacitor/local-notifications";
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip,
-  ResponsiveContainer, Area, AreaChart, CartesianGrid,
+  ResponsiveContainer, Area, AreaChart, CartesianGrid, ReferenceLine,
 } from "recharts";
-import { PRODUCTIVITY_DATA, MONTHLY_DATA, TASKS, JSON_RULES, OKRS } from "../mock/mockData";
-import { useTasks, isDone, isOverdue, sameDay, parseEffort, PROJECT_COLORS, type AppTask } from "./tarefas/context/TaskContext";
+import {
+  useTasks, isDone, isOverdue, parseEffort, completedAtOf, minutesSpent, fmtMinutes, deriveQuadrant, toLocalInput,
+  blockersOf, describeRule, RULE_TRIGGERS, PROJECT_COLORS,
+  type AppTask, type TimeSession, type Timer, type Goal, type Rule, type RuleAction, type RuleTrigger,
+} from "./tarefas/context/TaskContext";
 import { TaskDetailModal } from "./tarefas";
+import { useTick } from "./tarefas/extras";
+import { countLeaves, genId } from "./tarefas/utils/subtaskTree";
 import { openBlob } from "./tarefas/utils/anexos";
 
 const card = "rounded-xl p-3";
 const cardStyle = { background: "var(--surface)", border: "1px solid var(--border)" };
 
+// ── Helpers de período ────────────────────────────────────────────
+const DAY = 864e5;
+const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const startOfWeek = (d: Date) => { const s = startOfDay(d); s.setDate(s.getDate() - ((s.getDay() + 6) % 7)); return s; };
+const addDays = (d: Date, n: number) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const inRange = (iso: string | undefined, a: Date, b: Date) => {
+  if (!iso) return false;
+  const t = new Date(iso).getTime();
+  return t >= a.getTime() && t < b.getTime();
+};
+const ddmm = (d: Date) => d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
 
+// Sessões fechadas + o cronômetro rodando agora
+function liveSessions(sessions: TimeSession[], timer: Timer | null): TimeSession[] {
+  return timer ? [...sessions, { id: "agora", taskId: timer.taskId, start: timer.start, end: new Date().toISOString() }] : sessions;
+}
+// Minutos registrados dentro de [a, b), opcionalmente só de algumas tarefas
+function minutesIn(sessions: TimeSession[], a: Date, b: Date, only?: Set<string>) {
+  let ms = 0;
+  for (const s of sessions) {
+    if (only && !only.has(s.taskId)) continue;
+    const st = Math.max(new Date(s.start).getTime(), a.getTime());
+    const en = Math.min(new Date(s.end).getTime(), b.getTime());
+    if (en > st) ms += en - st;
+  }
+  return ms / 6e4;
+}
+const doneIn = (all: AppTask[], a: Date, b: Date) => all.filter(t => inRange(completedAtOf(t), a, b));
 
-// ── BI Dashboard ──────────────────────────────────────────────────
+// Capacidade diária em horas (usada em Bem-estar e no Fechamento)
+const CAP_KEY = "ordena-capacidade";
+const loadCapacity = () => Number(localStorage.getItem(CAP_KEY)) || 8;
+
+function Card({ title, sub, children, accent }: { title?: string; sub?: string; children: React.ReactNode; accent?: string }) {
+  return (
+    <div className={card} style={{ ...cardStyle, ...(accent ? { borderColor: accent } : {}) }}>
+      {title && <p className="text-[13px] font-semibold" style={{ color: "var(--text)" }}>{title}</p>}
+      {sub && <p className="text-[11px] mb-2" style={{ color: "var(--tertiary)" }}>{sub}</p>}
+      {!sub && title && <div className="h-2" />}
+      {children}
+    </div>
+  );
+}
+const chipStyle = (on: boolean) => on ? { background: "var(--accent)", color: "#fff" } : { border: "1px solid var(--border)", color: "var(--sub)" };
+const inputCls = "text-[13px] px-2.5 py-2 rounded-lg outline-none";
+const inputStyle = { background: "var(--sunken)", border: "1px solid var(--border)", color: "var(--text)" };
+const useChartColors = (isDark: boolean) => ({
+  grid: isDark ? "#273140" : "#DEE5ED",
+  tick: { fontSize: 10, fill: isDark ? "#93A0B1" : "#566273" },
+  tooltip: { backgroundColor: isDark ? "#151C27" : "#fff", border: `1px solid ${isDark ? "#273140" : "#DEE5ED"}`, borderRadius: 8, fontSize: 11 },
+});
+
+function Delta({ now, before }: { now: number; before: number }) {
+  if (now === before) return <span className="text-[11px]" style={{ color: "var(--tertiary)" }}>igual</span>;
+  const up = now > before;
+  const pct = before ? Math.round(((now - before) / before) * 100) : null;
+  const Icon = up ? TrendingUp : TrendingDown;
+  return (
+    <span className="text-[11px] inline-flex items-center gap-0.5" style={{ color: up ? "var(--success)" : "var(--critical)" }}>
+      <Icon size={11} /> {pct === null ? `+${now - before}` : `${up ? "+" : ""}${pct}%`}
+    </span>
+  );
+}
+
+// ── Painel de produtividade (US15) ────────────────────────────────
+type Period = "dias" | "semanas" | "meses";
+function buckets(period: Period) {
+  const now = new Date();
+  if (period === "dias") {
+    const d0 = startOfDay(now);
+    return Array.from({ length: 7 }, (_, i) => {
+      const a = addDays(d0, i - 6);
+      return { label: i === 6 ? "Hoje" : a.toLocaleDateString("pt-BR", { weekday: "short" }).replace(".", ""), a, b: addDays(a, 1) };
+    });
+  }
+  if (period === "semanas") {
+    const w0 = startOfWeek(now);
+    return Array.from({ length: 6 }, (_, i) => {
+      const a = addDays(w0, (i - 5) * 7);
+      return { label: ddmm(a), a, b: addDays(a, 7) };
+    });
+  }
+  return Array.from({ length: 6 }, (_, i) => {
+    const a = new Date(now.getFullYear(), now.getMonth() - 5 + i, 1);
+    return { label: a.toLocaleDateString("pt-BR", { month: "short" }).replace(".", ""), a, b: new Date(a.getFullYear(), a.getMonth() + 1, 1) };
+  });
+}
+
 export function BiSection({ isDark }: { isDark: boolean }) {
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
-  const tooltipStyle = { backgroundColor: isDark ? "#1e293b" : "#fff", border: "1px solid #334155", borderRadius: 8, fontSize: 11 };
+  const { tasks, archivedTasks, sessions, timer } = useTasks();
+  const all = [...tasks, ...archivedTasks];
+  const [period, setPeriod] = useState<Period>("dias");
+  const c = useChartColors(isDark);
+  const live = liveSessions(sessions, timer);
+  const now = new Date();
 
-  const { tasks } = useTasks();
   const pct = (n: number) => (tasks.length ? `${Math.round((n / tasks.length) * 100)}%` : "—");
   const avgEffort = tasks.length ? tasks.reduce((h, t) => h + parseEffort(t.effort), 0) / tasks.length : 0;
   const kpis = [
-    { label: "Taxa de Conclusão", value: pct(tasks.filter(isDone).length), color: "text-indigo-400", bg: "bg-indigo-500/10" },
-    { label: "Esforço Médio/Tarefa", value: `${avgEffort.toFixed(1)}h`, color: "text-emerald-400", bg: "bg-emerald-500/10" },
-    { label: "Índice de Atraso", value: pct(tasks.filter(isOverdue).length), color: "text-rose-400", bg: "bg-rose-500/10" },
+    { label: "Taxa de conclusão", value: pct(tasks.filter(isDone).length), color: "var(--accent)" },
+    { label: "Esforço médio", value: `${avgEffort.toFixed(1)}h`, color: "var(--success)" },
+    { label: "Índice de atraso", value: pct(tasks.filter(isOverdue).length), color: "var(--critical)" },
   ];
+
+  const bs = buckets(period);
+  const data = bs.map(({ label, a, b }) => ({
+    label,
+    concluidas: doneIn(all, a, b).length,
+    // prazo caiu no período e foi concluída depois dele (ou ainda está aberta e já venceu)
+    atrasadas: all.filter(t => {
+      if (!inRange(t.dueDate, a, b)) return false;
+      const due = new Date(t.dueDate).getTime();
+      const cAt = completedAtOf(t);
+      return cAt ? new Date(cAt).getTime() > due : due < Date.now();
+    }).length,
+    horas: +(minutesIn(live, a, b) / 60).toFixed(1),
+  }));
+  const anyHours = data.some(d => d.horas > 0);
+
+  const w0 = startOfWeek(now);
+  const m0 = new Date(now.getFullYear(), now.getMonth(), 1);
+  const cmp = [
+    { label: "Esta semana", now: doneIn(all, w0, addDays(w0, 7)).length, before: doneIn(all, addDays(w0, -7), w0).length, vs: "na semana passada" },
+    { label: "Este mês", now: doneIn(all, m0, addDays(now, 1)).length, before: doneIn(all, new Date(m0.getFullYear(), m0.getMonth() - 1, 1), m0).length, vs: "no mês passado" },
+  ];
+
+  const range = { a: bs[0].a, b: bs[bs.length - 1].b };
+  const byCat = Object.entries(doneIn(all, range.a, range.b).reduce<Record<string, number>>((acc, t) => {
+    acc[t.project] = (acc[t.project] ?? 0) + 1; return acc;
+  }, {})).sort((x, y) => y[1] - x[1]);
+  const maxCat = Math.max(1, ...byCat.map(([, n]) => n));
 
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-3 gap-2">
         {kpis.map(k => (
-          <div key={k.label} className={`${card} border rounded-xl p-2.5 ${k.bg}`}>
-            <p className={`text-base font-bold ${k.color}`}>{k.value}</p>
-            <p className={`text-[9px] ${sub} leading-tight`}>{k.label}</p>
+          <div key={k.label} className="rounded-xl p-2.5" style={cardStyle}>
+            <p className="text-base font-bold" style={{ color: k.color }}>{k.value}</p>
+            <p className="text-[10px] leading-tight" style={{ color: "var(--sub)" }}>{k.label}</p>
           </div>
         ))}
       </div>
 
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-3`}>Tarefas Concluídas por Dia <span className={`font-normal ${sub}`}>(exemplo)</span></p>
-        <ResponsiveContainer width="100%" height={120}>
-          <BarChart data={PRODUCTIVITY_DATA} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke={isDark ? "#334155" : "#e2e8f0"} />
-            <XAxis dataKey="day" tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-            <YAxis tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-            <Tooltip contentStyle={tooltipStyle} />
-            <Bar dataKey="concluidas" fill="#6366f1" radius={[4, 4, 0, 0]} name="Concluídas" />
-            <Bar dataKey="atrasadas" fill="#f43f5e" radius={[4, 4, 0, 0]} name="Atrasadas" />
-          </BarChart>
-        </ResponsiveContainer>
+      <div className="grid grid-cols-2 gap-2">
+        {cmp.map(x => (
+          <div key={x.label} className="rounded-xl p-3" style={cardStyle}>
+            <p className="text-[11px]" style={{ color: "var(--sub)" }}>{x.label}</p>
+            <p className="text-xl font-bold" style={{ color: "var(--text)" }}>{x.now} <span className="text-[11px] font-normal" style={{ color: "var(--tertiary)" }}>concluídas</span></p>
+            <p className="text-[11px]" style={{ color: "var(--tertiary)" }}><Delta now={x.now} before={x.before} /> vs {x.before} {x.vs}</p>
+          </div>
+        ))}
       </div>
 
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-3`}>Produtividade: Mensal vs Trimestral <span className={`font-normal ${sub}`}>(exemplo)</span></p>
-        <ResponsiveContainer width="100%" height={110}>
-          <AreaChart data={MONTHLY_DATA} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke={isDark ? "#334155" : "#e2e8f0"} />
-            <XAxis dataKey="month" tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-            <YAxis tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-            <Tooltip contentStyle={tooltipStyle} />
-            <Area type="monotone" dataKey="mensal" stroke="#6366f1" fill="#6366f120" name="Mensal" />
-            <Area type="monotone" dataKey="trimestral" stroke="#10b981" fill="#10b98120" name="Trimestral" />
-          </AreaChart>
-        </ResponsiveContainer>
+      <div className="flex gap-1.5">
+        {([["dias", "7 dias"], ["semanas", "6 semanas"], ["meses", "6 meses"]] as const).map(([k, l]) => (
+          <button key={k} onClick={() => setPeriod(k)} className="flex-1 text-[12px] font-medium py-1.5 rounded-full" style={chipStyle(period === k)}>{l}</button>
+        ))}
       </div>
+
+      <Card title="Concluídas e atrasadas" sub="Atrasada = o prazo caiu no período e a tarefa não foi feita até ele.">
+        <ResponsiveContainer width="100%" height={140}>
+          <BarChart data={data} margin={{ top: 0, right: 0, left: -24, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke={c.grid} />
+            <XAxis dataKey="label" tick={c.tick} />
+            <YAxis allowDecimals={false} tick={c.tick} />
+            <Tooltip contentStyle={c.tooltip} />
+            <Bar dataKey="concluidas" fill="#4C77E8" radius={[4, 4, 0, 0]} name="Concluídas" />
+            <Bar dataKey="atrasadas" fill="#E4706A" radius={[4, 4, 0, 0]} name="Atrasadas" />
+          </BarChart>
+        </ResponsiveContainer>
+      </Card>
+
+      <Card title="Horas registradas" sub={anyHours ? "Tempo marcado no cronômetro das tarefas." : "Use o cronômetro no detalhe da tarefa para ver suas horas aqui."}>
+        {anyHours && (
+          <ResponsiveContainer width="100%" height={110}>
+            <AreaChart data={data} margin={{ top: 0, right: 0, left: -24, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke={c.grid} />
+              <XAxis dataKey="label" tick={c.tick} />
+              <YAxis tick={c.tick} />
+              <Tooltip contentStyle={c.tooltip} />
+              <Area type="monotone" dataKey="horas" stroke="#4FAF83" fill="#4FAF8330" name="Horas" />
+            </AreaChart>
+          </ResponsiveContainer>
+        )}
+      </Card>
+
+      <Card title="Concluídas por categoria" sub={`No período (${ddmm(range.a)} a ${ddmm(addDays(range.b, -1))}).`}>
+        {byCat.length === 0 && <p className="text-[12px]" style={{ color: "var(--sub)" }}>Nada concluído no período.</p>}
+        {byCat.map(([p, n]) => (
+          <div key={p} className="flex items-center gap-2 py-1">
+            <span className="text-[12px] w-24 truncate" style={{ color: "var(--text)" }}>{p}</span>
+            <div className="flex-1 h-2 rounded-full overflow-hidden" style={{ background: "var(--sunken)" }}>
+              <div className="h-full rounded-full" style={{ width: `${(n / maxCat) * 100}%`, background: PROJECT_COLORS[p] ?? "var(--accent)" }} />
+            </div>
+            <span className="text-[12px] font-mono w-6 text-right" style={{ color: "var(--sub)" }}>{n}</span>
+          </div>
+        ))}
+      </Card>
     </div>
   );
 }
@@ -167,194 +316,241 @@ export function GanttSection({ isDark }: { isDark: boolean }) {
   );
 }
 
-// ── Telemetry ─────────────────────────────────────────────────────
-export function TelemetrySection({ isDark }: { isDark: boolean }) {
-  const [running, setRunning] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
-  const ref = useRef<ReturnType<typeof setInterval> | null>(null);
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
+// ── Tempo e estimativas (US16) ────────────────────────────────────
+const clock = (min: number) => {
+  const s = Math.floor(min * 60);
+  return `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+};
 
-  const toggle = () => {
-    if (running) {
-      setRunning(false);
-      if (ref.current) clearInterval(ref.current);
-    } else {
-      setRunning(true);
-      ref.current = setInterval(() => setElapsed(s => s + 1), 1000);
-    }
-  };
-  useEffect(() => () => { if (ref.current) clearInterval(ref.current); }, []);
+// Quanto o tempo real costuma passar do estimado, a partir das tarefas concluídas com tempo registrado
+function calibration(all: AppTask[], sessions: TimeSession[]) {
+  const samples = all.filter(t => isDone(t) && parseEffort(t.effort) > 0)
+    .map(t => ({ t, real: minutesSpent(t.id, sessions, null), est: parseEffort(t.effort) * 60 }))
+    .filter(x => x.real > 0);
+  const factorOf = (xs: typeof samples) => xs.length ? xs.reduce((s, x) => s + x.real, 0) / xs.reduce((s, x) => s + x.est, 0) : null;
+  const accuracy = samples.length ? Math.round(100 * samples.reduce((s, x) => s + Math.min(x.real, x.est) / Math.max(x.real, x.est), 0) / samples.length) : null;
+  const byCat: Record<string, number> = {};
+  for (const p of new Set(samples.map(x => x.t.project))) byCat[p] = factorOf(samples.filter(x => x.t.project === p))!;
+  return { samples, factor: factorOf(samples), accuracy, byCat };
+}
 
-  const fmt = (s: number) => `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60).toString().padStart(2, "0")}m`;
-
-  const task = TASKS[0];
-  const ci = task.complexityIndex;
+export function TelemetrySection({ isDark: _ }: { isDark: boolean }) {
+  const { tasks, archivedTasks, sessions, timer, startTimer, stopTimer, updateTask, removeSession } = useTasks();
+  const all = [...tasks, ...archivedTasks];
+  const open = tasks.filter(t => !isDone(t));
+  const [sel, setSel] = useState(() => timer?.taskId ?? open[0]?.id ?? "");
+  useTick(!!timer);
+  const task = tasks.find(t => t.id === sel);
+  const running = !!task && timer?.taskId === task.id;
+  const spent = task ? minutesSpent(task.id, sessions, timer) : 0;
+  const est = task ? parseEffort(task.effort) * 60 : 0;
+  const cal = calibration(all, sessions);
+  const factor = task ? cal.byCat[task.project] ?? cal.factor : null;
+  const suggested = est && factor ? Math.max(5, Math.round((est * factor) / 5) * 5) : null;
+  const complexity = task ? [
+    { label: "Subtarefas × 1,5", v: countLeaves(task.subtasks).total * 1.5 },
+    { label: "Dependências × 2", v: (task.dependsOn?.length ?? 0) * 2 },
+    { label: "Anexos × 0,5", v: (task.attachments?.length ?? 0) * 0.5 },
+    { label: "Anotações × 0,3", v: (task.notes?.length ?? 0) * 0.3 },
+  ] : [];
+  const ci = complexity.reduce((s, x) => s + x.v, 0);
+  const titleOf = (id: string) => all.find(t => t.id === id)?.title ?? "Tarefa excluída";
+  const recent = [...sessions].reverse().slice(0, 8);
 
   return (
     <div className="space-y-3">
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-1`}>{task.title}</p>
-        <p className={`text-[10px] ${sub} mb-3`}>{task.project}</p>
-
-        <div className="flex items-center justify-center gap-4 mb-3">
-          <div className="text-center">
-            <p className="text-2xl font-mono font-bold text-indigo-400">{fmt(elapsed)}</p>
-            <p className={`text-[10px] ${sub}`}>Tempo Real Gasto</p>
-          </div>
-          <div className={`w-px h-10 ${isDark ? "bg-slate-700" : "bg-slate-200"}`} />
-          <div className="text-center">
-            <p className="text-2xl font-mono font-bold text-amber-400">{task.estimatedTime}h 00m</p>
-            <p className={`text-[10px] ${sub}`}>Estimado</p>
-          </div>
-        </div>
-
-        <button onClick={toggle}
-          className={`w-full py-2.5 rounded-xl flex items-center justify-center gap-2 text-sm font-semibold transition-all ${running ? "bg-rose-500/20 border border-rose-500/30 text-rose-400" : "bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/30"}`}>
-          {running ? <><Pause size={14} /> Pausar Timer</> : <><Play size={14} /> Iniciar Timer</>}
-        </button>
-      </div>
-
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2`}>Precisão Histórica de Estimativas</p>
-        <div className="flex items-center gap-3">
-          <div className="relative w-16 h-16 flex-none">
-            <svg viewBox="0 0 36 36" className="w-16 h-16 -rotate-90">
-              <circle cx="18" cy="18" r="15" fill="none" stroke={isDark ? "#1e293b" : "#e2e8f0"} strokeWidth="3" />
-              <circle cx="18" cy="18" r="15" fill="none" stroke="#6366f1" strokeWidth="3"
-                strokeDasharray={`${85 * 0.942} ${100 * 0.942}`} strokeLinecap="round" />
-            </svg>
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className="text-xs font-bold text-indigo-400">85%</span>
+      <Card title="Cronômetro">
+        <select value={sel} onChange={e => setSel(e.target.value)} className={`${inputCls} w-full mb-3`} style={inputStyle}>
+          {open.length === 0 && <option value="">Nenhuma tarefa em aberto</option>}
+          {open.map(t => <option key={t.id} value={t.id}>{timer?.taskId === t.id ? "▶ " : ""}{t.title}</option>)}
+        </select>
+        {task && (
+          <>
+            <div className="flex items-center justify-center gap-4 mb-3">
+              <div className="text-center">
+                <p className="text-2xl font-mono font-bold" style={{ color: est && spent > est ? "var(--critical)" : "var(--accent)" }}>{clock(spent)}</p>
+                <p className="text-[10px]" style={{ color: "var(--sub)" }}>Tempo gasto</p>
+              </div>
+              <div className="w-px h-10" style={{ background: "var(--border)" }} />
+              <div className="text-center">
+                <p className="text-2xl font-mono font-bold" style={{ color: "var(--warning)" }}>{est ? fmtMinutes(est) : "—"}</p>
+                <p className="text-[10px]" style={{ color: "var(--sub)" }}>Estimado</p>
+              </div>
             </div>
-          </div>
-          <div>
-            <p className={`text-xs font-medium ${text}`}>85% de calibração histórica</p>
-            <p className={`text-[10px] ${sub}`}>Baseado nas últimas 23 estimativas</p>
-          </div>
-        </div>
-      </div>
+            <button onClick={() => running ? stopTimer() : startTimer(task.id)}
+              className="w-full py-2.5 rounded-xl flex items-center justify-center gap-2 text-sm font-semibold text-white"
+              style={{ background: running ? "var(--critical)" : "var(--success)" }}>
+              {running ? <><Pause size={14} /> Pausar</> : <><Play size={14} /> {timer ? "Trocar para esta tarefa" : "Iniciar"}</>}
+            </button>
+            {timer && !running && <p className="text-[11px] mt-1.5 text-center" style={{ color: "var(--tertiary)" }}>Rodando agora: {titleOf(timer.taskId)}</p>}
+            {suggested !== null && est > 0 && Math.abs(suggested - est) >= 5 && (
+              <div className="mt-3 p-2.5 rounded-lg text-[12px]" style={{ background: "var(--sunken)", color: "var(--text)" }}>
+                Pelo seu histórico{cal.byCat[task.project] ? ` em ${task.project}` : ""}, esta tarefa deve levar <b>{fmtMinutes(suggested)}</b> (estimado {fmtMinutes(est)}).
+                <button onClick={() => updateTask(task.id, { effort: fmtMinutes(suggested) })} className="block mt-1.5 font-semibold" style={{ color: "var(--accent)" }}>
+                  Usar {fmtMinutes(suggested)} como estimativa
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </Card>
 
-      <div className={`${card} border border-amber-500/20 rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2 flex items-center gap-1.5`}>
-          <Zap size={12} className="text-amber-400" /> Índice de Complexidade Multivariado
-        </p>
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-2xl font-bold text-amber-400">{ci.toFixed(1)}</span>
-          <span className={`text-xs px-2 py-1 rounded-lg ${ci > 10 ? "bg-rose-500/20 text-rose-400" : ci > 5 ? "bg-amber-500/20 text-amber-400" : "bg-emerald-500/20 text-emerald-400"}`}>
-            {ci > 10 ? "Alta Complexidade" : ci > 5 ? "Média Complexidade" : "Baixa Complexidade"}
-          </span>
-        </div>
-        <div className="space-y-1 text-[10px] text-slate-400 font-mono">
-          <div className="flex justify-between"><span>Subtarefas × 1.5</span><span>{(task.subtasks.length * 1.5).toFixed(1)}</span></div>
-          <div className="flex justify-between"><span>Dependências × 2.0</span><span>{(task.dependencies.length * 2.0).toFixed(1)}</span></div>
-          <div className="flex justify-between"><span>Anexos × 0.5</span><span>{(task.attachments.length * 0.5).toFixed(1)}</span></div>
-          <div className="flex justify-between"><span>Comentários × 0.3</span><span>{(task.comments.length * 0.3).toFixed(1)}</span></div>
-          <div className={`flex justify-between pt-1 border-t border-slate-700 font-bold ${isDark ? "text-slate-200" : "text-slate-700"}`}>
-            <span>Total</span><span>{ci}</span>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ── Predictive ────────────────────────────────────────────────────
-export function PredictSection({ isDark }: { isDark: boolean }) {
-  const { tasks } = useTasks();
-  const velocity = 4.2; // ponytail: ritmo fixo de exemplo, calcular pelo histórico quando houver data de conclusão
-  const remaining = tasks.filter(t => !isDone(t)).length;
-  const donePct = tasks.length ? Math.round((tasks.filter(isDone).length / tasks.length) * 100) : 0;
-  const eta = new Date(Date.now() + Math.ceil(remaining / velocity) * 86400000);
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
-
-  return (
-    <div className="space-y-3">
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-3`}>Burndown Preditivo — Semana</p>
-        <div className="flex items-start gap-3 mb-3">
-          <div className="flex-1">
-            <p className={`text-[10px] ${sub} mb-0.5`}>Velocidade atual</p>
-            <p className="text-lg font-bold text-indigo-400">4,2 tarefas/dia</p>
-          </div>
-          <div className="flex-1">
-            <p className={`text-[10px] ${sub} mb-0.5`}>Tarefas restantes</p>
-            <p className="text-lg font-bold text-amber-400">{remaining}</p>
-          </div>
-          <div className="flex-1">
-            <p className={`text-[10px] ${sub} mb-0.5`}>Data prevista</p>
-            <p className="text-sm font-bold text-emerald-400">{eta.toLocaleDateString("pt-BR")}</p>
-          </div>
-        </div>
-        <div className="h-1.5 bg-slate-700 rounded-full overflow-hidden">
-          <div style={{ width: `${donePct}%` }} className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 rounded-full" />
-        </div>
-        <p className={`text-[10px] ${sub} mt-1`}>{donePct}% das tarefas concluídas</p>
-      </div>
-    </div>
-  );
-}
-
-
-// ── Burnout ───────────────────────────────────────────────────────
-export function BurnoutSection({ isDark }: { isDark: boolean }) {
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
-  const [dismissed, setDismissed] = useState(false);
-
-  const hoursToday = 8.3;
-  const pct = Math.min(100, (hoursToday / 8) * 100);
-
-  return (
-    <div className="space-y-3">
-      {!dismissed && (
-        <div className="bg-orange-500/15 border border-orange-500/30 rounded-xl p-3 relative">
-          <button onClick={() => setDismissed(true)} className="absolute top-2 right-2 text-slate-400"><X size={14} /></button>
-          <div className="flex items-start gap-2">
-            <Coffee size={16} className="text-orange-400 flex-none mt-0.5" />
-            <div>
-              <p className="text-xs font-semibold text-orange-400 mb-0.5">Alerta de Burnout Preditivo</p>
-              <p className={`text-xs ${isDark ? "text-orange-200" : "text-orange-800"}`}>
-                Você acumulou mais de <strong>8 horas</strong> de tarefas críticas hoje.
-                Sugestão de Pausa de <strong>15 minutos</strong> recomendada.
+      <Card title="Precisão das suas estimativas" sub={cal.samples.length ? `Baseado em ${cal.samples.length} tarefa${cal.samples.length > 1 ? "s" : ""} concluída${cal.samples.length > 1 ? "s" : ""} com tempo registrado.` : "Conclua tarefas com o cronômetro para calibrar."}>
+        {cal.accuracy !== null && cal.factor !== null && (
+          <>
+            <div className="flex items-center gap-3">
+              <div className="relative w-16 h-16 flex-none">
+                <svg viewBox="0 0 36 36" className="w-16 h-16 -rotate-90">
+                  <circle cx="18" cy="18" r="15" fill="none" stroke="var(--sunken)" strokeWidth="3" />
+                  <circle cx="18" cy="18" r="15" fill="none" stroke="var(--accent)" strokeWidth="3" strokeDasharray={`${cal.accuracy * 0.942} 94.2`} strokeLinecap="round" />
+                </svg>
+                <span className="absolute inset-0 flex items-center justify-center text-xs font-bold" style={{ color: "var(--accent)" }}>{cal.accuracy}%</span>
+              </div>
+              <p className="text-[12px]" style={{ color: "var(--text)" }}>
+                {Math.abs(cal.factor - 1) < 0.1 ? "Suas estimativas estão certeiras." :
+                  cal.factor > 1 ? `Você costuma levar ${cal.factor.toFixed(1).replace(".", ",")}× o tempo estimado.` :
+                  `Você costuma terminar em ${Math.round(cal.factor * 100)}% do tempo estimado.`}
               </p>
-              <button className={`mt-2 text-[10px] bg-orange-500/30 ${isDark ? "text-orange-300" : "text-orange-800"} px-3 py-1 rounded-full`}>
-                Iniciar Pausa Guiada
-              </button>
             </div>
+            {Object.keys(cal.byCat).length > 1 && (
+              <div className="mt-2 space-y-0.5">
+                {Object.entries(cal.byCat).map(([p, f]) => (
+                  <p key={p} className="text-[11px] flex justify-between" style={{ color: "var(--sub)" }}><span>{p}</span><span className="font-mono">{f.toFixed(2).replace(".", ",")}×</span></p>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </Card>
+
+      {task && (
+        <Card title="Índice de complexidade" sub={task.title}>
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-2xl font-bold" style={{ color: "var(--warning)" }}>{ci.toFixed(1).replace(".", ",")}</span>
+            <span className="text-[11px] px-2 py-1 rounded-lg" style={{ background: "var(--sunken)", color: ci > 10 ? "var(--critical)" : ci > 5 ? "var(--warning)" : "var(--success)" }}>
+              {ci > 10 ? "Alta" : ci > 5 ? "Média" : "Baixa"}
+            </span>
           </div>
-        </div>
+          {complexity.map(x => (
+            <p key={x.label} className="text-[11px] font-mono flex justify-between" style={{ color: "var(--sub)" }}><span>{x.label}</span><span>{x.v.toFixed(1)}</span></p>
+          ))}
+        </Card>
       )}
 
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2`}>Radar de Saúde Ocupacional</p>
-        <div className="flex items-center gap-3 mb-2">
-          <div className="relative w-16 h-16 flex-none">
-            <svg viewBox="0 0 36 36" className="w-16 h-16 -rotate-90">
-              <circle cx="18" cy="18" r="15" fill="none" stroke={isDark ? "#1e293b" : "#e2e8f0"} strokeWidth="3" />
-              <circle cx="18" cy="18" r="15" fill="none"
-                stroke={pct > 90 ? "#f43f5e" : pct > 70 ? "#f97316" : "#22c55e"}
-                strokeWidth="3"
-                strokeDasharray={`${pct * 0.942} ${100 * 0.942}`}
-                strokeLinecap="round" />
-            </svg>
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className={`text-xs font-bold ${pct > 90 ? "text-rose-400" : pct > 70 ? "text-orange-400" : "text-emerald-400"}`}>{Math.round(pct)}%</span>
+      {recent.length > 0 && (
+        <Card title="Últimos registros">
+          {recent.map(s => (
+            <div key={s.id} className="flex items-center gap-2 py-1.5" style={{ borderTop: "1px solid var(--border)" }}>
+              <div className="flex-1 min-w-0">
+                <p className="text-[12px] truncate" style={{ color: "var(--text)" }}>{titleOf(s.taskId)}</p>
+                <p className="text-[10px]" style={{ color: "var(--tertiary)" }}>{new Date(s.start).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</p>
+              </div>
+              <span className="text-[12px] font-mono" style={{ color: "var(--sub)" }}>{fmtMinutes((new Date(s.end).getTime() - new Date(s.start).getTime()) / 6e4)}</span>
+              <button aria-label="Apagar registro" onClick={() => removeSession(s.id)} style={{ color: "var(--tertiary)" }}><X size={14} /></button>
             </div>
-          </div>
-          <div>
-            <p className={`text-sm font-bold ${pct > 90 ? "text-rose-400" : pct > 70 ? "text-orange-400" : "text-emerald-400"}`}>
-              {pct > 90 ? "Zona Crítica" : pct > 70 ? "Atenção" : "Saudável"}
-            </p>
-            <p className={`text-[10px] ${sub}`}>{hoursToday}h trabalhadas hoje</p>
-            <p className={`text-[10px] ${sub}`}>Meta diária: 8h</p>
-          </div>
+          ))}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ── Projeções (US18) ──────────────────────────────────────────────
+// Ritmo = tarefas concluídas nos últimos 14 dias ÷ 14. A data prevista é quando, nesse ritmo, as abertas acabam.
+const WINDOW = 14;
+export function PredictSection({ isDark }: { isDark: boolean }) {
+  const { tasks, archivedTasks, categories, sessions, timer } = useTasks();
+  const all = [...tasks, ...archivedTasks];
+  const c = useChartColors(isDark);
+  const today = startOfDay(new Date());
+  const from = addDays(today, -WINDOW + 1);
+  const tomorrow = addDays(today, 1);
+  const open = tasks.filter(t => !isDone(t));
+  const velocity = doneIn(all, from, tomorrow).length / WINDOW;
+  const etaDays = velocity ? Math.ceil(open.length / velocity) : null;
+  const eta = etaDays !== null ? addDays(today, etaDays) : null;
+  const remainingH = open.reduce((s, t) => s + parseEffort(t.effort), 0);
+  const hoursPerDay = minutesIn(liveSessions(sessions, timer), from, tomorrow) / 60 / WINDOW;
+  const donePct = tasks.length ? Math.round((tasks.filter(isDone).length / tasks.length) * 100) : 0;
+
+  // Burndown: abertas ao fim de cada um dos últimos 14 dias (real) e a queda prevista a partir de hoje
+  const openAt = (end: Date) => all.filter(t => {
+    if (t.createdAt && new Date(t.createdAt) >= end) return false;
+    const cAt = completedAtOf(t);
+    return !cAt || new Date(cAt) >= end;
+  }).length;
+  const chart: { label: string; real?: number; previsto?: number }[] = [];
+  for (let i = -WINDOW + 1; i <= 0; i++) {
+    const d = addDays(today, i);
+    chart.push({ label: ddmm(d), real: i === 0 ? open.length : openAt(addDays(d, 1)) });
+  }
+  chart[chart.length - 1].previsto = open.length;
+  if (velocity) {
+    for (let i = 1; i <= Math.min(etaDays!, 30); i++)
+      chart.push({ label: ddmm(addDays(today, i)), previsto: Math.max(0, +(open.length - velocity * i).toFixed(1)) });
+  }
+
+  const cats = categories.map(cat => {
+    const left = open.filter(t => t.project === cat.name);
+    if (!left.length) return null;
+    const v = doneIn(all.filter(t => t.project === cat.name), from, tomorrow).length / WINDOW;
+    const end = v ? addDays(today, Math.ceil(left.length / v)) : null;
+    const limitIso = cat.end || left.map(t => t.dueDate).sort().pop()!;
+    const limit = new Date(limitIso.length <= 10 ? `${limitIso}T23:59` : limitIso);
+    const late = end ? Math.ceil((end.getTime() - startOfDay(limit).getTime()) / DAY) : null;
+    return { cat, left: left.length, end, limit, late, usesEnd: !!cat.end };
+  }).filter(Boolean) as { cat: { name: string; color: string }; left: number; end: Date | null; limit: Date; late: number | null; usesEnd: boolean }[];
+
+  return (
+    <div className="space-y-3">
+      <Card title="Previsão de conclusão" sub={`Ritmo dos últimos ${WINDOW} dias.`}>
+        <div className="grid grid-cols-3 gap-2 mb-3">
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Ritmo</p><p className="text-lg font-bold" style={{ color: "var(--accent)" }}>{velocity.toFixed(1).replace(".", ",")}<span className="text-[10px] font-normal">/dia</span></p></div>
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Em aberto</p><p className="text-lg font-bold" style={{ color: "var(--warning)" }}>{open.length}</p></div>
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Data prevista</p><p className="text-sm font-bold mt-1" style={{ color: "var(--success)" }}>{eta ? eta.toLocaleDateString("pt-BR") : "—"}</p></div>
         </div>
-      </div>
+        {!velocity && <p className="text-[12px] mb-2" style={{ color: "var(--sub)" }}>Nenhuma tarefa concluída nos últimos {WINDOW} dias; conclua algumas para o app calcular seu ritmo.</p>}
+        <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--sunken)" }}>
+          <div style={{ width: `${donePct}%`, background: "var(--success)" }} className="h-full rounded-full" />
+        </div>
+        <p className="text-[10px] mt-1" style={{ color: "var(--sub)" }}>{donePct}% das tarefas concluídas</p>
+        {remainingH > 0 && (
+          <p className="text-[12px] mt-2" style={{ color: "var(--text)" }}>
+            Faltam <b>{fmtMinutes(remainingH * 60)}</b> de esforço estimado.
+            {hoursPerDay > 0 ? ` No seu ritmo de ${fmtMinutes(hoursPerDay * 60)} registradas por dia, são cerca de ${Math.ceil(remainingH / hoursPerDay)} dia(s).` : ""}
+          </p>
+        )}
+      </Card>
+
+      <Card title="Burndown" sub="Tarefas em aberto ao fim de cada dia e a queda prevista no ritmo atual.">
+        <ResponsiveContainer width="100%" height={140}>
+          <LineChart data={chart} margin={{ top: 4, right: 4, left: -24, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke={c.grid} />
+            <XAxis dataKey="label" tick={c.tick} interval="preserveStartEnd" />
+            <YAxis allowDecimals={false} tick={c.tick} />
+            <Tooltip contentStyle={c.tooltip} />
+            <Line type="monotone" dataKey="real" stroke="#4C77E8" strokeWidth={2} dot={false} name="Em aberto" connectNulls={false} />
+            <Line type="monotone" dataKey="previsto" stroke="#4FAF83" strokeDasharray="4 3" strokeWidth={2} dot={false} name="Previsto" />
+          </LineChart>
+        </ResponsiveContainer>
+      </Card>
+
+      {cats.length > 0 && (
+        <Card title="Por categoria" sub="Compara a previsão com a data de fim da categoria (ou o último prazo dela).">
+          {cats.map(({ cat, left, end, limit, late, usesEnd }) => (
+            <div key={cat.name} className="flex items-center gap-2 py-1.5" style={{ borderTop: "1px solid var(--border)" }}>
+              <span className="w-2 h-2 rounded-full flex-none" style={{ background: cat.color }} />
+              <div className="flex-1 min-w-0">
+                <p className="text-[12px] font-medium" style={{ color: "var(--text)" }}>{cat.name} <span style={{ color: "var(--tertiary)" }}>· {left} em aberto</span></p>
+                <p className="text-[10px]" style={{ color: "var(--tertiary)" }}>{usesEnd ? "Fim" : "Último prazo"}: {limit.toLocaleDateString("pt-BR")}{end ? ` · previsto ${end.toLocaleDateString("pt-BR")}` : ""}</p>
+              </div>
+              <span className="text-[11px] font-semibold" style={{ color: late === null ? "var(--tertiary)" : late > 0 ? "var(--critical)" : "var(--success)" }}>
+                {late === null ? "sem ritmo" : late > 0 ? `${late}d de atraso` : "no prazo"}
+              </span>
+            </div>
+          ))}
+        </Card>
+      )}
     </div>
   );
 }
@@ -362,11 +558,14 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
 // ── Backup e relatório PDF (US23) ─────────────────────────────────
 // O backup é um arquivo .json com tudo que o app guarda; o Android oferece onde salvar
 // (Google Drive, Downloads, WhatsApp...), e restaurar lê esse arquivo de volta.
-const BACKUP_KEYS = ["ordena-tasks", "ordena-categorias", "ordena-status", "ordena-modelos", "ordena-historico"];
+const BACKUP_KEYS = [
+  "ordena-tasks", "ordena-categorias", "ordena-status", "ordena-modelos", "ordena-historico",
+  "ordena-tempo", "ordena-metas", "ordena-automacoes", "ordena-capacidade",
+];
 const LAST_KEY = "ordena-ultimo-backup";
 const stamp = () => new Date().toISOString().slice(0, 10);
 
-function buildReport(tasks: AppTask[]) {
+function buildReport(tasks: AppTask[], archived: AppTask[], sessions: TimeSession[]) {
   const pdf = new jsPDF({ unit: "mm", format: "a4" });
   let y = 20;
   const line = (txt: string, size = 10, bold = false, gap = 6) => {
@@ -379,13 +578,23 @@ function buildReport(tasks: AppTask[]) {
   const fmt = (iso: string) => new Date(iso).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   const open = tasks.filter(t => !isDone(t)).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
   const done = tasks.filter(isDone);
-  const week = done.filter(t => Date.now() - new Date(t.updatedAt).getTime() < 7 * 864e5);
+  const week = done.filter(t => Date.now() - new Date(completedAtOf(t)!).getTime() < 7 * 864e5);
   const late = tasks.filter(isOverdue);
 
   line("Ordena — Relatório de tarefas", 18, true, 9);
   line(`Gerado em ${new Date().toLocaleString("pt-BR")}`, 10, false, 10);
   line("Resumo", 13, true, 7);
   line(`Em aberto: ${open.length}   Concluídas: ${done.length}   Atrasadas: ${late.length}   Concluídas nos últimos 7 dias: ${week.length}`, 10, false, 10);
+  // Produtividade (US15): comparativos por período e horas registradas
+  const all = [...tasks, ...archived];
+  const now = new Date();
+  const w0 = startOfWeek(now);
+  const m0 = new Date(now.getFullYear(), now.getMonth(), 1);
+  const tomorrow = addDays(startOfDay(now), 1);
+  line("Produtividade", 13, true, 7);
+  line(`Concluídas nesta semana: ${doneIn(all, w0, tomorrow).length} (semana passada: ${doneIn(all, addDays(w0, -7), w0).length})`);
+  line(`Concluídas neste mês: ${doneIn(all, m0, tomorrow).length} (mês passado: ${doneIn(all, new Date(m0.getFullYear(), m0.getMonth() - 1, 1), m0).length})`);
+  line(`Horas registradas nesta semana: ${fmtMinutes(minutesIn(sessions, w0, tomorrow))} (semana passada: ${fmtMinutes(minutesIn(sessions, addDays(w0, -7), w0))})`, 10, false, 10);
   if (late.length) {
     line("Atrasadas", 13, true, 7);
     late.forEach(t => line(`• ${t.title} — prazo ${fmt(t.dueDate)} (${t.project}, prioridade ${t.priority})`));
@@ -406,7 +615,7 @@ function buildReport(tasks: AppTask[]) {
 }
 
 export function BackupSection(_: { isDark: boolean }) {
-  const { tasks, notify } = useTasks();
+  const { tasks, archivedTasks, sessions, notify } = useTasks();
   const [last, setLast] = useState(() => localStorage.getItem(LAST_KEY));
   const [msg, setMsg] = useState("");
   const [pending, setPending] = useState<Record<string, unknown> | null>(null);
@@ -441,14 +650,14 @@ export function BackupSection(_: { isDark: boolean }) {
     location.reload();
   };
 
-  const exportPdf = () => openBlob(buildReport(tasks), `ordena-relatorio-${stamp()}.pdf`).catch(() => notify("Não foi possível gerar o PDF."));
+  const exportPdf = () => openBlob(buildReport(tasks, archivedTasks, sessions), `ordena-relatorio-${stamp()}.pdf`).catch(() => notify("Não foi possível gerar o PDF."));
 
   return (
     <div className="space-y-3">
       <div className={card} style={cardStyle}>
         <p className="text-[13px] font-semibold mb-0.5" style={{ color: "var(--text)" }}>Backup</p>
         <p className="text-[12px] mb-3" style={{ color: "var(--tertiary)" }}>
-          Gera um arquivo com suas tarefas, categorias, status, modelos e histórico. Salve no Google Drive para ter uma cópia na nuvem.
+          Gera um arquivo com suas tarefas, categorias, status, modelos, histórico, tempo registrado, metas e automações. Salve no Google Drive para ter uma cópia na nuvem.
           {last && <><br />Último backup: {new Date(last).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</>}
         </p>
         <button onClick={exportBackup} className={btn} style={{ background: "var(--accent)", color: "#fff" }}>
@@ -474,7 +683,7 @@ export function BackupSection(_: { isDark: boolean }) {
 
       <div className={card} style={cardStyle}>
         <p className="text-[13px] font-semibold mb-0.5" style={{ color: "var(--text)" }}>Relatório em PDF</p>
-        <p className="text-[12px] mb-3" style={{ color: "var(--tertiary)" }}>Resumo, atrasadas, tarefas em aberto por categoria e o que você concluiu na semana.</p>
+        <p className="text-[12px] mb-3" style={{ color: "var(--tertiary)" }}>Resumo, comparativo da semana e do mês, horas registradas, atrasadas, tarefas em aberto por categoria e o que você concluiu na semana.</p>
         <button onClick={exportPdf} className={btn} style={{ background: "var(--accent)", color: "#fff" }}>
           <Download size={14} /> Exportar relatório PDF
         </button>
@@ -483,145 +692,490 @@ export function BackupSection(_: { isDark: boolean }) {
   );
 }
 
-// ── OKRs ──────────────────────────────────────────────────────────
-export function OkrSection({ isDark }: { isDark: boolean }) {
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
+// ── Bem-estar e carga diária (US22) ───────────────────────────────
+const PAUSE_KEY = "ordena-pausa";
+const PAUSE_NOTIF = 909090;
+const CONTINUOUS_LIMIT = 50; // minutos seguidos antes de sugerir pausa
 
-  return (
-    <div className="space-y-3">
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-3 flex items-center gap-1.5`}>
-          <Target size={12} className="text-emerald-400" /> Metas Pessoais (OKRs)
-        </p>
-        {OKRS.map(okr => {
-          const pct = Math.round((okr.current / okr.target) * 100);
-          return (
-            <div key={okr.id} className="mb-4 last:mb-0">
-              <div className="flex items-center justify-between mb-1">
-                <p className={`text-xs font-medium ${text} flex-1`}>{okr.goal}</p>
-                <span className="text-xs font-mono font-bold text-indigo-400 ml-2">{pct}%</span>
-              </div>
-              <div className="h-2 bg-slate-700 rounded-full overflow-hidden mb-1">
-                <div className={`h-full rounded-full ${pct >= 80 ? "bg-emerald-500" : pct >= 50 ? "bg-amber-500" : "bg-rose-500"}`}
-                  style={{ width: `${pct}%` }} />
-              </div>
-              <p className={`text-[10px] ${sub}`}>{okr.current} / {okr.target} {okr.unit}</p>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
+// Minutos seguidos de trabalho até agora (sessões com intervalos de menos de 10 min contam como uma só)
+function continuousMinutes(sessions: TimeSession[], timer: Timer | null) {
+  if (!timer) return 0;
+  let start = new Date(timer.start).getTime();
+  const sorted = [...sessions].sort((a, b) => b.end.localeCompare(a.end));
+  for (const s of sorted) {
+    if (start - new Date(s.end).getTime() > 10 * 6e4) break;
+    start = Math.min(start, new Date(s.start).getTime());
+  }
+  return (Date.now() - start) / 6e4;
 }
 
-// ── JSON Rules ────────────────────────────────────────────────────
-export function RulesSection({ isDark }: { isDark: boolean }) {
-  const [rules, setRules] = useState(JSON_RULES);
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
+// Novo prazo um dia depois (mesmo horário), nunca no passado
+function postpone(t: AppTask) {
+  const d = new Date(t.dueDate);
+  const tgt = addDays(startOfDay(new Date()), 1);
+  tgt.setHours(d.getHours(), d.getMinutes());
+  return toLocalInput(tgt);
+}
+
+export function BurnoutSection({ isDark }: { isDark: boolean }) {
+  const { tasks, sessions, timer, stopTimer, updateTask, notify } = useTasks();
+  const [capacity, setCapacity] = useState(loadCapacity);
+  const [pauseUntil, setPauseUntil] = useState(() => Number(localStorage.getItem(PAUSE_KEY)) || 0);
+  useEffect(() => { localStorage.setItem(CAP_KEY, String(capacity)); }, [capacity]);
+  useTick(!!timer || pauseUntil > Date.now());
+  const c = useChartColors(isDark);
+  const today = startOfDay(new Date());
+  const tomorrow = addDays(today, 1);
+
+  const open = tasks.filter(t => !isDone(t));
+  const todayTasks = open.filter(t => new Date(t.dueDate) < tomorrow); // vence hoje ou já atrasada
+  const loadH = todayTasks.reduce((s, t) => s + parseEffort(t.effort), 0);
+  const workedH = minutesIn(liveSessions(sessions, timer), today, tomorrow) / 60;
+  const pct = Math.round((loadH / capacity) * 100);
+  const level = pct > 100 ? { label: "Sobrecarga", color: "var(--critical)" } : pct > 75 ? { label: "Dia cheio", color: "var(--warning)" } : { label: "Tranquilo", color: "var(--success)" };
+  const cont = continuousMinutes(sessions, timer);
+  const pausing = pauseUntil > Date.now();
+
+  // O que adiar para caber na capacidade: menor prioridade primeiro, depois as maiores
+  const rank = { Baixa: 0, Média: 1, Alta: 2 } as const;
+  const toMove: AppTask[] = [];
+  let excess = loadH - capacity;
+  for (const t of [...todayTasks].sort((a, b) => rank[a.priority] - rank[b.priority] || parseEffort(b.effort) - parseEffort(a.effort))) {
+    if (excess <= 0) break;
+    if (t.priority === "Alta" && toMove.length) break;
+    toMove.push(t);
+    excess -= parseEffort(t.effort);
+  }
+
+  const week = Array.from({ length: 7 }, (_, i) => {
+    const a = addDays(today, i);
+    const b = addDays(a, 1);
+    return {
+      label: i === 0 ? "Hoje" : a.toLocaleDateString("pt-BR", { weekday: "short" }).replace(".", ""),
+      horas: +open.filter(t => (i === 0 ? new Date(t.dueDate) < b : inRange(t.dueDate, a, b))).reduce((s, t) => s + parseEffort(t.effort), 0).toFixed(1),
+    };
+  });
+
+  const startPause = async (min: number) => {
+    stopTimer();
+    const until = Date.now() + min * 6e4;
+    localStorage.setItem(PAUSE_KEY, String(until));
+    setPauseUntil(until);
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await LocalNotifications.requestPermissions();
+        await LocalNotifications.schedule({ notifications: [{ id: PAUSE_NOTIF, title: "Fim da pausa", body: "Hora de voltar. Bom trabalho!", schedule: { at: new Date(until), allowWhileIdle: true } }] });
+      } catch { /* sem permissão: a contagem na tela continua */ }
+    }
+  };
+  const endPause = () => {
+    localStorage.removeItem(PAUSE_KEY);
+    setPauseUntil(0);
+    if (Capacitor.isNativePlatform()) LocalNotifications.cancel({ notifications: [{ id: PAUSE_NOTIF }] }).catch(() => {});
+  };
+  const left = Math.max(0, pauseUntil - Date.now()) / 1000;
 
   return (
     <div className="space-y-3">
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2 flex items-center gap-1.5`}>
-          <Code2 size={12} className="text-teal-400" /> Regras Automáticas (Se → Então)
-        </p>
-        {rules.map(rule => (
-          <div key={rule.id} className={`mb-3 rounded-xl border p-2.5 transition-all ${rule.active ? "border-teal-500/30 bg-teal-500/5" : "border-slate-700/50 bg-slate-700/20 opacity-60"}`}>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className={`text-[10px] font-semibold ${rule.active ? "text-teal-400" : sub}`}>Regra #{rule.id.slice(-1)}</span>
-              <button onClick={() => setRules(rs => rs.map(r => r.id === rule.id ? { ...r, active: !r.active } : r))}
-                className={`w-8 h-4 rounded-full transition-colors ${rule.active ? "bg-teal-500" : "bg-slate-600"} relative`}>
-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${rule.active ? "translate-x-4" : "translate-x-0.5"}`} />
+      {pausing ? (
+        <Card title="Pausa em andamento" accent="var(--success)">
+          <p className="text-3xl font-mono font-bold text-center" style={{ color: "var(--success)" }}>
+            {Math.floor(left / 60)}:{String(Math.floor(left % 60)).padStart(2, "0")}
+          </p>
+          <p className="text-[12px] text-center mt-1" style={{ color: "var(--sub)" }}>Levante, beba água, olhe para longe da tela.</p>
+          <button onClick={endPause} className="w-full mt-3 py-2 rounded-xl text-[13px] font-semibold" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>Encerrar pausa</button>
+        </Card>
+      ) : (cont >= CONTINUOUS_LIMIT || workedH >= capacity) && (
+        <Card accent="var(--warning)">
+          <div className="flex items-start gap-2">
+            <Coffee size={16} className="flex-none mt-0.5" style={{ color: "var(--warning)" }} />
+            <div className="flex-1">
+              <p className="text-[13px] font-semibold" style={{ color: "var(--warning)" }}>Hora de uma pausa</p>
+              <p className="text-[12px]" style={{ color: "var(--text)" }}>
+                {cont >= CONTINUOUS_LIMIT ? `Você está há ${fmtMinutes(cont)} sem parar.` : `Você já registrou ${fmtMinutes(workedH * 60)} hoje, sua capacidade é ${capacity}h.`}
+              </p>
+            </div>
+          </div>
+          <div className="flex gap-2 mt-2">
+            {[5, 10, 15].map(m => (
+              <button key={m} onClick={() => startPause(m)} className="flex-1 py-1.5 rounded-lg text-[12px] font-semibold" style={{ background: "var(--sunken)", color: "var(--warning)" }}>Pausa {m} min</button>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Card title="Carga de hoje" sub="Esforço das tarefas que vencem hoje ou estão atrasadas, comparado com quanto você consegue fazer num dia.">
+        <div className="flex items-center gap-3">
+          <div className="relative w-16 h-16 flex-none">
+            <svg viewBox="0 0 36 36" className="w-16 h-16 -rotate-90">
+              <circle cx="18" cy="18" r="15" fill="none" stroke="var(--sunken)" strokeWidth="3" />
+              <circle cx="18" cy="18" r="15" fill="none" stroke={level.color} strokeWidth="3" strokeDasharray={`${Math.min(100, pct) * 0.942} 94.2`} strokeLinecap="round" />
+            </svg>
+            <span className="absolute inset-0 flex items-center justify-center text-xs font-bold" style={{ color: level.color }}>{pct}%</span>
+          </div>
+          <div className="flex-1">
+            <p className="text-sm font-bold" style={{ color: level.color }}>{level.label}</p>
+            <p className="text-[11px]" style={{ color: "var(--sub)" }}>{fmtMinutes(loadH * 60)} de tarefas · {todayTasks.length} tarefa(s)</p>
+            <p className="text-[11px]" style={{ color: "var(--sub)" }}>{fmtMinutes(workedH * 60)} registradas hoje</p>
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-[12px] mt-3" style={{ color: "var(--sub)" }}>
+          Capacidade por dia
+          <input type="number" min={1} max={16} inputMode="numeric" value={capacity}
+            onChange={e => setCapacity(Math.min(16, Math.max(1, Number(e.target.value) || 1)))}
+            className={`${inputCls} w-16`} style={inputStyle} /> horas
+        </label>
+      </Card>
+
+      {toMove.length > 0 && (
+        <Card title="Sugestão para aliviar o dia" sub={`Passa ${fmtMinutes((loadH - capacity) * 60)} da sua capacidade. Adiar estas para amanhã:`} accent="var(--critical)">
+          {toMove.map(t => (
+            <div key={t.id} className="flex items-center gap-2 py-1.5" style={{ borderTop: "1px solid var(--border)" }}>
+              <div className="flex-1 min-w-0">
+                <p className="text-[12px] truncate" style={{ color: "var(--text)" }}>{t.title}</p>
+                <p className="text-[10px]" style={{ color: "var(--tertiary)" }}>{t.priority} · {t.effort}</p>
+              </div>
+              <button onClick={() => { const d = postpone(t); updateTask(t.id, { dueDate: d, quadrant: deriveQuadrant(t.priority, d) }); notify(`✓ "${t.title}" foi para amanhã`); }}
+                className="text-[11px] font-semibold px-2.5 py-1 rounded-lg" style={{ background: "var(--sunken)", color: "var(--accent)" }}>
+                Adiar
               </button>
             </div>
-            <div className={`${isDark ? "bg-slate-900/60" : "bg-slate-50"} rounded-lg p-2 font-mono text-[10px]`}>
-              <p className="text-amber-400">IF: <span className="text-slate-300">{rule.condition}</span></p>
-              <p className="text-emerald-400 mt-0.5">THEN: <span className="text-slate-300">{rule.action}</span></p>
-            </div>
-          </div>
-        ))}
-        <button className="w-full py-2 rounded-xl border border-dashed border-teal-500/30 text-teal-400 text-xs hover:bg-teal-500/10 transition-colors flex items-center justify-center gap-1.5">
-          <Code2 size={11} /> Adicionar Nova Regra
-        </button>
-      </div>
+          ))}
+        </Card>
+      )}
+
+      <Card title="Próximos 7 dias" sub="Horas de tarefas por dia; a linha é a sua capacidade.">
+        <ResponsiveContainer width="100%" height={120}>
+          <BarChart data={week} margin={{ top: 4, right: 0, left: -24, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke={c.grid} />
+            <XAxis dataKey="label" tick={c.tick} />
+            <YAxis tick={c.tick} />
+            <Tooltip contentStyle={c.tooltip} />
+            <ReferenceLine y={capacity} stroke="#E4706A" strokeDasharray="4 3" />
+            <Bar dataKey="horas" fill="#4C77E8" radius={[4, 4, 0, 0]} name="Horas" />
+          </BarChart>
+        </ResponsiveContainer>
+      </Card>
     </div>
   );
 }
 
-// ── Daily Close ───────────────────────────────────────────────────
-export function DailySection({ isDark }: { isDark: boolean }) {
-  const text = isDark ? "text-slate-100" : "text-slate-900";
-  const sub = isDark ? "text-slate-400" : "text-slate-500";
-  const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
-  const [checked, setChecked] = useState<Record<string, boolean>>({});
-  const { tasks } = useTasks();
-  const now = new Date();
-  const tomorrow = new Date(now.getTime() + 864e5);
-  const doneToday = tasks.filter(t => isDone(t) && sameDay(t.updatedAt, now));
-  const tomorrowTasks = tasks.filter(t => !isDone(t) && sameDay(t.dueDate, tomorrow));
-  const quickest = tasks.filter(t => !isDone(t) && parseEffort(t.effort) > 0)
-    .sort((a, b) => parseEffort(a.effort) - parseEffort(b.effort))[0];
-  const checkpoints = [25, 50, 75, 100];
+// ── Metas pessoais (US24) ─────────────────────────────────────────
+function goalValue(g: Goal, all: AppTask[], sessions: TimeSession[], a: Date, b: Date) {
+  const pool = g.project ? all.filter(t => t.project === g.project) : all;
+  if (g.metric === "tarefas") return doneIn(pool, a, b).length;
+  return minutesIn(sessions, a, b, g.project ? new Set(pool.map(t => t.id)) : undefined) / 60;
+}
+const goalLabel = (g: Goal) =>
+  `${g.metric === "tarefas" ? `${g.target} tarefa${g.target > 1 ? "s" : ""}` : `${g.target}h de foco`} por ${g.period}${g.project ? ` em ${g.project}` : ""}`;
+
+export function OkrSection({ isDark: _ }: { isDark: boolean }) {
+  const { tasks, archivedTasks, sessions, timer, goals, setGoals, categories } = useTasks();
+  const all = [...tasks, ...archivedTasks];
+  const live = liveSessions(sessions, timer);
+  const today = startOfDay(new Date());
+  const [form, setForm] = useState<Omit<Goal, "id"> | null>(null);
+
+  const rows = goals.map(g => {
+    const a = g.period === "dia" ? today : startOfWeek(today);
+    const b = addDays(a, g.period === "dia" ? 1 : 7);
+    const value = goalValue(g, all, live, a, b);
+    // Sequência: dias (ou semanas) seguidos batendo a meta; o período atual só conta se já bateu
+    const step = g.period === "dia" ? 1 : 7;
+    const hits = Array.from({ length: 7 }, (_, i) => {
+      const s = addDays(a, -step * (6 - i));
+      return goalValue(g, all, live, s, addDays(s, step)) >= g.target;
+    });
+    let streak = 0;
+    for (let i = hits.length - 1; i >= 0; i--) {
+      if (hits[i]) streak++;
+      else if (i === hits.length - 1) continue;
+      else break;
+    }
+    return { g, value, pct: Math.min(100, Math.round((value / g.target) * 100)), hits, streak };
+  });
+
+  const add = () => {
+    if (!form || form.target <= 0) return;
+    setGoals([...goals, { ...form, id: genId() }]);
+    setForm(null);
+  };
 
   return (
     <div className="space-y-3">
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-3 flex items-center gap-1.5`}>
-          <Moon size={12} className="text-indigo-400" /> Fechamento Diário — D+1
-        </p>
-        <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-2.5 mb-3">
-          <p className="text-xs font-semibold text-emerald-400 mb-1">Entregues Hoje</p>
-          {doneToday.length === 0 && <p className="text-xs text-emerald-300">Nada concluído hoje ainda.</p>}
-          {doneToday.map(t => (
-            <p key={t.id} className="text-xs text-emerald-300">— {t.title}</p>
-          ))}
-        </div>
-        <p className={`text-xs font-semibold ${text} mb-2`}>Planejamento D+1 — Amanhã</p>
-        {tomorrowTasks.length === 0 && <p className={`text-xs ${sub}`}>Nenhuma tarefa com prazo amanhã.</p>}
-        {tomorrowTasks.map(t => (
-          <div key={t.id} className="flex items-center gap-2 py-1.5 border-b border-slate-700/30 last:border-0">
-            <button onClick={() => setChecked(c => ({ ...c, [t.id]: !c[t.id] }))} className="flex-none">
-              {checked[t.id] ? <CheckCircle2 size={14} className="text-emerald-400" /> : <div className="w-3.5 h-3.5 rounded-full border-2 border-slate-600" />}
-            </button>
-            <span className={`text-xs flex-1 ${checked[t.id] ? "line-through text-slate-500" : text}`}>{t.title}</span>
-            <span className="text-[10px] font-mono text-slate-500">{t.effort}</span>
+      {rows.length === 0 && <Card><p className="text-[12px]" style={{ color: "var(--sub)" }}>Nenhuma meta ainda. Crie uma abaixo.</p></Card>}
+      {rows.map(({ g, value, pct, hits, streak }) => (
+        <Card key={g.id}>
+          <div className="flex items-start gap-2 mb-1">
+            <Target size={14} className="flex-none mt-0.5" style={{ color: pct >= 100 ? "var(--success)" : "var(--accent)" }} />
+            <p className="text-[13px] font-medium flex-1" style={{ color: "var(--text)" }}>{goalLabel(g)}</p>
+            <button aria-label="Excluir meta" onClick={() => setGoals(goals.filter(x => x.id !== g.id))} style={{ color: "var(--tertiary)" }}><Trash2 size={13} /></button>
           </div>
-        ))}
-      </div>
-
-      <div className={`${card} border border-amber-500/20 rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2 flex items-center gap-1.5`}>
-          <Zap size={12} className="text-amber-400" /> Anti-Procrastinação — Task do Momento
-        </p>
-        <div className="bg-amber-500/10 border border-amber-500/20 rounded-xl p-2.5">
-          <p className="text-xs font-bold text-amber-300 mb-0.5">
-            {quickest ? `Iniciar agora: ${quickest.title}` : "Nenhuma tarefa pendente"}
-          </p>
-          {quickest && <p className={`text-[10px] ${sub}`}>A mais rápida da lista • {quickest.effort}</p>}
-          <button className="mt-2 w-full py-1.5 rounded-lg bg-amber-500/30 text-amber-300 text-xs font-semibold">
-            ▶ Iniciar Agora
-          </button>
-        </div>
-      </div>
-
-      <div className={`${card} border rounded-xl p-3`}>
-        <p className={`text-xs font-semibold ${text} mb-2`}>Checkpoints — Entrega do TCC</p>
-        <div className="flex gap-2">
-          {checkpoints.map(cp => (
-            <div key={cp} className="flex-1 text-center">
-              <div className={`h-8 rounded-lg flex items-center justify-center text-xs font-bold mb-1 ${checked[`cp${cp}`] ? "bg-indigo-500 text-white" : isDark ? "bg-slate-700 text-slate-400" : "bg-slate-100 text-slate-500"}`}
-                onClick={() => setChecked(c => ({ ...c, [`cp${cp}`]: !c[`cp${cp}`] }))}>
-                {cp}%
-              </div>
-              <p className={`text-[8px] ${sub}`}>{cp === 25 ? "2 dias" : cp === 50 ? "4 dias" : cp === 75 ? "6 dias" : "8 dias"}</p>
+          <div className="h-2 rounded-full overflow-hidden mb-1" style={{ background: "var(--sunken)" }}>
+            <div className="h-full rounded-full" style={{ width: `${pct}%`, background: pct >= 100 ? "var(--success)" : pct >= 50 ? "var(--warning)" : "var(--critical)" }} />
+          </div>
+          <div className="flex items-center justify-between">
+            <p className="text-[11px]" style={{ color: "var(--sub)" }}>
+              {g.metric === "horas" ? fmtMinutes(value * 60) : value} de {g.metric === "horas" ? `${g.target}h` : g.target} {g.period === "dia" ? "hoje" : "nesta semana"}{pct >= 100 ? " · batida! 🎉" : ""}
+            </p>
+            <div className="flex items-center gap-1">
+              {hits.map((h, i) => <span key={i} className="w-2 h-2 rounded-full" style={{ background: h ? "var(--success)" : "var(--sunken)" }} />)}
+              {streak > 1 && <span className="text-[11px] ml-1 inline-flex items-center gap-0.5" style={{ color: "var(--warning)" }}><Flame size={11} />{streak}</span>}
             </div>
+          </div>
+        </Card>
+      ))}
+
+      {form ? (
+        <Card title="Nova meta">
+          <div className="grid grid-cols-2 gap-2">
+            <select value={form.metric} onChange={e => setForm({ ...form, metric: e.target.value as Goal["metric"] })} className={inputCls} style={inputStyle}>
+              <option value="tarefas">Tarefas concluídas</option>
+              <option value="horas">Horas de foco</option>
+            </select>
+            <select value={form.period} onChange={e => setForm({ ...form, period: e.target.value as Goal["period"] })} className={inputCls} style={inputStyle}>
+              <option value="dia">Por dia</option>
+              <option value="semana">Por semana</option>
+            </select>
+            <input type="number" min={1} inputMode="numeric" value={form.target} onChange={e => setForm({ ...form, target: Number(e.target.value) })} className={inputCls} style={inputStyle} />
+            <select value={form.project ?? ""} onChange={e => setForm({ ...form, project: e.target.value || undefined })} className={inputCls} style={inputStyle}>
+              <option value="">Todas as categorias</option>
+              {categories.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+            </select>
+          </div>
+          <div className="flex gap-2 mt-3">
+            <button onClick={() => setForm(null)} className="px-3 py-2 rounded-lg text-[12px]" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>Cancelar</button>
+            <button onClick={add} disabled={form.target <= 0} className="flex-1 py-2 rounded-lg text-[12px] font-semibold text-white disabled:opacity-40" style={{ background: "var(--accent)" }}>Criar meta</button>
+          </div>
+        </Card>
+      ) : (
+        <button onClick={() => setForm({ metric: "tarefas", period: "dia", target: 3 })}
+          className="w-full py-2.5 rounded-xl text-[13px] font-semibold flex items-center justify-center gap-1.5" style={{ border: "1px dashed var(--accent)", color: "var(--accent)" }}>
+          <Plus size={14} /> Nova meta
+        </button>
+      )}
+      <p className="text-[11px] px-1" style={{ color: "var(--tertiary)" }}>
+        As metas usam as tarefas que você conclui e o tempo do cronômetro. As bolinhas mostram os últimos 7 {""}dias (ou semanas); a chama é a sequência atual.
+      </p>
+    </div>
+  );
+}
+
+// ── Automações (US26) ─────────────────────────────────────────────
+export function RulesSection({ isDark: _ }: { isDark: boolean }) {
+  const { rules, setRules, categories, statuses, history } = useTasks();
+  const blank: Omit<Rule, "id" | "active"> = { trigger: "criar", action: { kind: "prioridade", value: "Alta" } };
+  const [form, setForm] = useState<Omit<Rule, "id" | "active"> | null>(null);
+  const runs = history.filter(h => h.action === "Automação").slice(0, 5);
+  const defaultValue = (kind: RuleAction["kind"]) =>
+    kind === "prioridade" ? "Alta" : kind === "status" ? statuses[1]?.name ?? "Pendente" : kind === "categoria" ? categories[0]?.name ?? "Pessoal" : "";
+
+  const add = () => {
+    if (!form || !form.action.value.trim()) return;
+    const tag = form.tag?.trim().toLowerCase().replace(/^#/, "") || undefined;
+    const value = form.action.kind === "tag" ? form.action.value.trim().toLowerCase().replace(/^#/, "") : form.action.value;
+    setRules([...rules, { ...form, tag, action: { ...form.action, value }, id: genId(), active: true }]);
+    setForm(null);
+  };
+
+  return (
+    <div className="space-y-3">
+      {rules.length === 0 && <Card><p className="text-[12px]" style={{ color: "var(--sub)" }}>Nenhuma regra. Crie uma abaixo.</p></Card>}
+      {rules.map(r => {
+        const d = describeRule(r);
+        return (
+          <div key={r.id} className={`${card} transition-opacity`} style={{ ...cardStyle, opacity: r.active ? 1 : 0.55 }}>
+            <div className="flex items-start gap-2">
+              <div className="flex-1 font-mono text-[11px] space-y-0.5">
+                <p><span style={{ color: "var(--warning)" }}>SE</span> <span style={{ color: "var(--text)" }}>{d.when}</span></p>
+                <p><span style={{ color: "var(--success)" }}>ENTÃO</span> <span style={{ color: "var(--text)" }}>{d.then}</span></p>
+              </div>
+              <button aria-label={r.active ? "Desligar regra" : "Ligar regra"} onClick={() => setRules(rules.map(x => x.id === r.id ? { ...x, active: !x.active } : x))}
+                className="w-9 h-5 rounded-full relative flex-none" style={{ background: r.active ? "var(--accent)" : "var(--sunken)" }}>
+                <span className="absolute top-0.5 w-4 h-4 rounded-full bg-white transition-transform" style={{ transform: `translateX(${r.active ? 18 : 2}px)` }} />
+              </button>
+              <button aria-label="Excluir regra" onClick={() => setRules(rules.filter(x => x.id !== r.id))} style={{ color: "var(--tertiary)" }}><Trash2 size={13} /></button>
+            </div>
+          </div>
+        );
+      })}
+
+      {form ? (
+        <Card title="Nova regra">
+          <p className="text-[11px] font-semibold mb-1" style={{ color: "var(--warning)" }}>SE</p>
+          <div className="grid grid-cols-2 gap-2">
+            <select value={form.trigger} onChange={e => setForm({ ...form, trigger: e.target.value as RuleTrigger })} className={`${inputCls} col-span-2`} style={inputStyle}>
+              {Object.entries(RULE_TRIGGERS).map(([k, l]) => <option key={k} value={k}>{l} uma tarefa</option>)}
+            </select>
+            <select value={form.project ?? ""} onChange={e => setForm({ ...form, project: e.target.value || undefined })} className={inputCls} style={inputStyle}>
+              <option value="">Qualquer categoria</option>
+              {categories.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+            </select>
+            <input placeholder="com a tag (opcional)" value={form.tag ?? ""} onChange={e => setForm({ ...form, tag: e.target.value })} className={inputCls} style={inputStyle} />
+          </div>
+          <p className="text-[11px] font-semibold mt-3 mb-1" style={{ color: "var(--success)" }}>ENTÃO</p>
+          <div className="grid grid-cols-2 gap-2">
+            <select value={form.action.kind} onChange={e => { const kind = e.target.value as RuleAction["kind"]; setForm({ ...form, action: { kind, value: defaultValue(kind) } }); }} className={inputCls} style={inputStyle}>
+              <option value="prioridade">Mudar prioridade</option>
+              <option value="status">Mudar status</option>
+              <option value="categoria">Mover para categoria</option>
+              <option value="tag">Adicionar tag</option>
+            </select>
+            {form.action.kind === "tag" ? (
+              <input placeholder="tag" value={form.action.value} onChange={e => setForm({ ...form, action: { ...form.action, value: e.target.value } })} className={inputCls} style={inputStyle} />
+            ) : (
+              <select value={form.action.value} onChange={e => setForm({ ...form, action: { ...form.action, value: e.target.value } })} className={inputCls} style={inputStyle}>
+                {(form.action.kind === "prioridade" ? ["Alta", "Média", "Baixa"] : form.action.kind === "status" ? statuses.map(s => s.name) : categories.map(c => c.name))
+                  .map(v => <option key={v} value={v}>{v}</option>)}
+              </select>
+            )}
+          </div>
+          <div className="flex gap-2 mt-3">
+            <button onClick={() => setForm(null)} className="px-3 py-2 rounded-lg text-[12px]" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>Cancelar</button>
+            <button onClick={add} disabled={!form.action.value.trim()} className="flex-1 py-2 rounded-lg text-[12px] font-semibold text-white disabled:opacity-40" style={{ background: "var(--accent)" }}>Criar regra</button>
+          </div>
+        </Card>
+      ) : (
+        <button onClick={() => setForm(blank)}
+          className="w-full py-2.5 rounded-xl text-[13px] font-semibold flex items-center justify-center gap-1.5" style={{ border: "1px dashed var(--accent)", color: "var(--accent)" }}>
+          <Code2 size={14} /> Nova regra
+        </button>
+      )}
+
+      {runs.length > 0 && (
+        <Card title="Últimas execuções">
+          {runs.map(h => (
+            <p key={h.id} className="text-[12px] py-0.5 flex justify-between gap-2" style={{ color: "var(--text)" }}>
+              <span className="truncate">{h.title}</span>
+              <span className="flex-none text-[10px]" style={{ color: "var(--tertiary)" }}>{new Date(h.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
+            </p>
           ))}
-        </div>
-      </div>
+        </Card>
+      )}
+      <p className="text-[11px] px-1" style={{ color: "var(--tertiary)" }}>
+        As regras rodam na hora ao criar e ao concluir. "Quando atrasar" é conferido ao abrir o app e a cada minuto com ele aberto, uma vez por tarefa.
+      </p>
+    </div>
+  );
+}
+
+// ── Fechamento diário, plano D+1 e checkpoints (US27) ─────────────
+const CHECKPOINTS = [25, 50, 75, 100];
+
+export function DailySection({ isDark }: { isDark: boolean }) {
+  const { tasks, sessions, timer, startTimer, updateTask, notify } = useTasks();
+  const [openId, setOpenId] = useState<string | null>(null);
+  const now = new Date();
+  const today = startOfDay(now);
+  const tomorrow = addDays(today, 1);
+  const capacity = loadCapacity();
+  const open = tasks.filter(t => !isDone(t));
+  const doneToday = doneIn(tasks, today, tomorrow);
+  const workedH = minutesIn(liveSessions(sessions, timer), today, tomorrow) / 60;
+  const tomorrowTasks = open.filter(t => inRange(t.dueDate, tomorrow, addDays(tomorrow, 1)));
+  const tomorrowH = tomorrowTasks.reduce((s, t) => s + parseEffort(t.effort), 0);
+  const late = open.filter(isOverdue);
+  const quickest = open.filter(t => parseEffort(t.effort) > 0 && !blockersOf(t, tasks).length)
+    .sort((a, b) => parseEffort(a.effort) - parseEffort(b.effort))[0];
+
+  // Checkpoints: marcos de 25/50/75/100% das subtarefas distribuídos entre a criação e o prazo
+  const withSubs = open.filter(t => countLeaves(t.subtasks).total > 0);
+  const [cpId, setCpId] = useState(() => withSubs[0]?.id ?? "");
+  const cpTask = withSubs.find(t => t.id === cpId) ?? withSubs[0];
+  let cps: { cp: number; at: Date; state: "ok" | "late" | "next" }[] = [];
+  let expected = 0, progress = 0;
+  if (cpTask) {
+    const { completed, total } = countLeaves(cpTask.subtasks);
+    progress = Math.round((completed / total) * 100);
+    const start = new Date(cpTask.createdAt ?? cpTask.updatedAt).getTime();
+    const end = Math.max(new Date(cpTask.dueDate).getTime(), start + 36e5);
+    expected = Math.min(100, Math.max(0, Math.round(((Date.now() - start) / (end - start)) * 100)));
+    cps = CHECKPOINTS.map(cp => {
+      const at = new Date(start + ((end - start) * cp) / 100);
+      return { cp, at, state: progress >= cp ? "ok" : at.getTime() < Date.now() ? "late" : "next" };
+    });
+  }
+  const moveToTomorrow = (t: AppTask) => {
+    const d = postpone(t);
+    updateTask(t.id, { dueDate: d, quadrant: deriveQuadrant(t.priority, d) });
+  };
+  const openTask = tasks.find(t => t.id === openId);
+
+  return (
+    <div className="space-y-3">
+      <Card title="Fechamento de hoje" sub={`${doneToday.length} concluída${doneToday.length === 1 ? "" : "s"} · ${fmtMinutes(workedH * 60)} registradas`}>
+        {doneToday.length === 0 && <p className="text-[12px]" style={{ color: "var(--sub)" }}>Nada concluído hoje ainda.</p>}
+        {doneToday.map(t => (
+          <p key={t.id} className="text-[12px] py-0.5 flex items-center gap-1.5" style={{ color: "var(--success)" }}><CheckCircle2 size={12} /> {t.title}</p>
+        ))}
+      </Card>
+
+      <Card title="Plano de amanhã" sub={`${tomorrowTasks.length} tarefa(s) · ${fmtMinutes(tomorrowH * 60)} de ${capacity}h de capacidade`}
+        accent={tomorrowH > capacity ? "var(--critical)" : undefined}>
+        {tomorrowTasks.length === 0 && <p className="text-[12px]" style={{ color: "var(--sub)" }}>Nenhuma tarefa com prazo amanhã.</p>}
+        {tomorrowTasks.map(t => (
+          <button key={t.id} onClick={() => setOpenId(t.id)} className="w-full flex items-center gap-2 py-1.5 text-left" style={{ borderTop: "1px solid var(--border)" }}>
+            <span className="w-2 h-2 rounded-full flex-none" style={{ background: PROJECT_COLORS[t.project] ?? "var(--accent)" }} />
+            <span className="text-[12px] flex-1 truncate" style={{ color: "var(--text)" }}>{t.title}</span>
+            <span className="text-[10px] font-mono" style={{ color: "var(--tertiary)" }}>{new Date(t.dueDate).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })} · {t.effort}</span>
+          </button>
+        ))}
+        {tomorrowH > capacity && <p className="text-[11px] mt-1" style={{ color: "var(--critical)" }}>Amanhã já passa da sua capacidade. Veja Bem-estar e Carga Diária.</p>}
+        {late.length > 0 && (
+          <>
+            <p className="text-[11px] font-semibold mt-3 mb-1" style={{ color: "var(--critical)" }}>Atrasadas: replanejar para amanhã?</p>
+            {late.map(t => (
+              <div key={t.id} className="flex items-center gap-2 py-1">
+                <span className="text-[12px] flex-1 truncate" style={{ color: "var(--text)" }}>{t.title}</span>
+                <button onClick={() => moveToTomorrow(t)} className="text-[11px] font-semibold px-2 py-1 rounded-lg" style={{ background: "var(--sunken)", color: "var(--accent)" }}>Para amanhã</button>
+              </div>
+            ))}
+          </>
+        )}
+      </Card>
+
+      <Card title="Comece pela mais rápida" accent="var(--warning)">
+        {quickest ? (
+          <>
+            <p className="text-[13px] font-semibold" style={{ color: "var(--text)" }}>{quickest.title}</p>
+            <p className="text-[11px]" style={{ color: "var(--sub)" }}>{quickest.effort} · {quickest.project}</p>
+            <button disabled={timer?.taskId === quickest.id}
+              onClick={() => { startTimer(quickest.id); notify(`▶ Cronômetro iniciado: ${quickest.title}`); }}
+              className="mt-2 w-full py-2 rounded-lg text-[12px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50" style={{ background: "var(--sunken)", color: "var(--warning)" }}>
+              <Play size={12} /> {timer?.taskId === quickest.id ? "Cronômetro rodando" : "Iniciar agora"}
+            </button>
+          </>
+        ) : <p className="text-[12px]" style={{ color: "var(--sub)" }}>Nenhuma tarefa pendente com esforço estimado.</p>}
+      </Card>
+
+      <Card title="Checkpoints" sub="Marcos de progresso das subtarefas, distribuídos entre a criação da tarefa e o prazo.">
+        {!cpTask && <p className="text-[12px]" style={{ color: "var(--sub)" }}>Crie subtarefas numa tarefa para acompanhar checkpoints.</p>}
+        {cpTask && (
+          <>
+            <select value={cpTask.id} onChange={e => setCpId(e.target.value)} className={`${inputCls} w-full mb-3`} style={inputStyle}>
+              {withSubs.map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+            </select>
+            <div className="flex gap-2">
+              {cps.map(({ cp, at, state }) => (
+                <div key={cp} className="flex-1 text-center">
+                  <div className="h-8 rounded-lg flex items-center justify-center text-xs font-bold mb-1"
+                    style={state === "ok" ? { background: "var(--success)", color: "#fff" } : state === "late" ? { background: "var(--critical)", color: "#fff" } : { background: "var(--sunken)", color: "var(--sub)" }}>
+                    {state === "ok" ? <CheckCircle2 size={14} /> : `${cp}%`}
+                  </div>
+                  <p className="text-[9px]" style={{ color: state === "late" ? "var(--critical)" : "var(--tertiary)" }}>
+                    {at.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} {at.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <p className="text-[12px] mt-2" style={{ color: progress >= expected ? "var(--success)" : "var(--critical)" }}>
+              {progress}% feito · o esperado agora era {expected}%{progress >= expected ? ". Em dia!" : ". Um pouco atrás."}
+            </p>
+            <button onClick={() => setOpenId(cpTask.id)} className="text-[12px] font-semibold mt-1" style={{ color: "var(--accent)" }}>Abrir tarefa</button>
+          </>
+        )}
+      </Card>
+      {openTask && <TaskDetailModal task={openTask} isDark={isDark} onClose={() => setOpenId(null)} />}
     </div>
   );
 }
