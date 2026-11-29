@@ -3,7 +3,7 @@ import {
   CheckSquare, Folder, Calendar, BarChart2, Settings, Sun, Moon, Monitor, Trash2, Pencil, ChevronLeft, ChevronRight, ArrowLeft, Plus, LogOut, MapPin, Repeat, AlertCircle, Link2, TrendingUp, Clock, Heart, Target, HardDrive, Wrench, Copy, Search, Moon as MoonIcon, Map as MapIcon, Camera,
 } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
-import { Camera as CameraPlugin, CameraResultType, CameraSource } from "@capacitor/camera";
+import { Camera as CameraPlugin, MediaTypeSelection } from "@capacitor/camera";
 import { loadProfile, saveProfile, initialOf, type Profile } from "./perfil";
 import TarefasHome, { TaskCard, TaskDetailModal } from "./telas/tarefas";
 import {
@@ -639,6 +639,7 @@ function ProfileCard() {
   const [edit, setEdit] = useState<Profile | null>(null);
   const [menu, setMenu] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
 
   const usePhoto = async (src: string) => {
     try {
@@ -648,22 +649,35 @@ function ProfileCard() {
       notify("✓ Foto de perfil atualizada");
     } catch { notify("Não foi possível usar essa imagem."); }
   };
-  const pickNative = async (source: CameraSource) => {
+  // Câmera e galeria pelo plugin nativo. Se o plugin falhar (por exemplo, app instalado sem o Gradle sincronizado),
+  // cai no seletor de arquivos do Android, que também oferece câmera e galeria.
+  const pickNative = async (kind: "camera" | "galeria") => {
     setMenu(false);
     try {
-      const perm = await CameraPlugin.requestPermissions({ permissions: source === CameraSource.Camera ? ["camera"] : ["photos"] });
-      if (source === CameraSource.Camera && perm.camera === "denied") { notify("Permita o acesso à câmera nas configurações do Android."); return; }
-      const img = await CameraPlugin.getPhoto({ source, resultType: CameraResultType.DataUrl, quality: 85, width: 512, correctOrientation: true });
-      if (img.dataUrl) await usePhoto(img.dataUrl);
+      if (kind === "camera") {
+        const perm = await CameraPlugin.requestPermissions({ permissions: ["camera"] });
+        if (perm.camera === "denied") { notify("Permita a câmera do Ordena em Configurações > Apps > Ordena > Permissões."); return; }
+        const r = await CameraPlugin.takePhoto({ quality: 85, targetWidth: 512, targetHeight: 512, correctOrientation: true });
+        const src = r.webPath ?? (r.thumbnail ? `data:image/jpeg;base64,${r.thumbnail}` : null);
+        if (src) await usePhoto(src);
+      } else {
+        const { results } = await CameraPlugin.chooseFromGallery({ mediaType: MediaTypeSelection.Photo, limit: 1, quality: 85, targetWidth: 512 });
+        const r = results[0];
+        const src = r?.webPath ?? (r?.thumbnail ? `data:image/jpeg;base64,${r.thumbnail}` : null);
+        if (src) await usePhoto(src);
+      }
     } catch (e) {
-      // cancelar a câmera/galeria também cai aqui: só avisa se foi outro erro
-      if (!String(e).toLowerCase().includes("cancel")) notify("Não foi possível abrir a câmera.");
+      const msg = String((e as { message?: string })?.message ?? e);
+      if (/cancel/i.test(msg)) return; // o usuário fechou a câmera/galeria
+      console.warn("Câmera:", msg);
+      (kind === "camera" ? cameraRef : fileRef).current?.click();
     }
   };
   const pickFile = async (f: File | undefined) => {
     setMenu(false);
     if (f) { const url = URL.createObjectURL(f); await usePhoto(url); URL.revokeObjectURL(url); }
     if (fileRef.current) fileRef.current.value = "";
+    if (cameraRef.current) cameraRef.current.value = "";
   };
   const remove = () => { localStorage.removeItem(PHOTO_KEY); setPhoto(null); setMenu(false); };
   const save = () => {
@@ -704,8 +718,8 @@ function ProfileCard() {
         <div className="mt-3 rounded-xl overflow-hidden" style={{ background: "var(--sunken)", border: "1px solid var(--border)" }}>
           {native ? (
             <>
-              <button className={item} style={{ color: "var(--text)" }} onClick={() => pickNative(CameraSource.Camera)}>Tirar foto</button>
-              <button className={item} style={{ color: "var(--text)", borderTop: "1px solid var(--border)" }} onClick={() => pickNative(CameraSource.Photos)}>Escolher da galeria</button>
+              <button className={item} style={{ color: "var(--text)" }} onClick={() => pickNative("camera")}>Tirar foto</button>
+              <button className={item} style={{ color: "var(--text)", borderTop: "1px solid var(--border)" }} onClick={() => pickNative("galeria")}>Escolher da galeria</button>
             </>
           ) : (
             <button className={item} style={{ color: "var(--text)" }} onClick={() => fileRef.current?.click()}>Escolher imagem</button>
@@ -724,6 +738,7 @@ function ProfileCard() {
         </div>
       )}
       <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={e => pickFile(e.target.files?.[0])} />
+      <input ref={cameraRef} type="file" accept="image/*" capture="user" className="hidden" onChange={e => pickFile(e.target.files?.[0])} />
     </div>
   );
 }

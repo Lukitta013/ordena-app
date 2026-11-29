@@ -182,7 +182,7 @@ const PERIOD_KEY = "ordena-painel-periodo";
 const WEEKDAYS = ["domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado"];
 
 export function BiSection({ isDark }: { isDark: boolean }) {
-  const { tasks, archivedTasks, sessions, timer, hasMock, removeMock } = useTasks();
+  const { tasks, archivedTasks, sessions, timer } = useTasks();
   const all = [...tasks, ...archivedTasks];
   const [period, setPeriodRaw] = useState<Period>(() => (localStorage.getItem(PERIOD_KEY) as Period) || "30d");
   const [selBar, setSelBar] = useState<string | null>(null);
@@ -360,13 +360,6 @@ export function BiSection({ isDark }: { isDark: boolean }) {
           </div>
         ))}
       </Card>
-
-      {hasMock && (
-        <p className="text-[11px] px-1" style={{ color: "var(--tertiary)" }}>
-          Os gráficos incluem dados de exemplo dos últimos 6 meses (tarefas arquivadas e tempo registrado).{" "}
-          <button onClick={removeMock} className="font-semibold" style={{ color: "var(--critical)" }}>Remover dados de exemplo</button>
-        </p>
-      )}
     </div>
   );
 }
@@ -942,8 +935,9 @@ function postpone(t: AppTask) {
 }
 
 export function BurnoutSection({ isDark }: { isDark: boolean }) {
-  const { tasks, sessions, timer, stopTimer, updateTask, notify } = useTasks();
+  const { tasks, archivedTasks, sessions, timer, stopTimer, updateTask, notify } = useTasks();
   const [capacity, setCapacity] = useState(loadCapacity);
+  const [capDraft, setCapDraft] = useState(() => String(loadCapacity()));
   const [pauseUntil, setPauseUntil] = useState(() => Number(localStorage.getItem(PAUSE_KEY)) || 0);
   useEffect(() => { localStorage.setItem(CAP_KEY, String(capacity)); }, [capacity]);
   useTick(!!timer || pauseUntil > Date.now());
@@ -985,6 +979,31 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
   });
   const [selDay, setSelDay] = useState<string | null>(null);
   const itemsOf = (l: string) => week.find(w => w.label === l)?.items ?? [];
+
+  // Últimos 6 meses: horas registradas e tarefas concluídas por semana, comparadas com a capacidade da semana (5 dias úteis)
+  const all = [...tasks, ...archivedTasks];
+  const live = liveSessions(sessions, timer);
+  const w0 = startOfWeek(today);
+  const hist = Array.from({ length: 26 }, (_, i) => {
+    const a = addDays(w0, (i - 25) * 7);
+    const b = addDays(a, 7);
+    const done = doneIn(all, a, b);
+    return { label: ddmm(a), a, b, horas: +(minutesIn(live, a, b) / 60).toFixed(1), tarefas: done.length, done };
+  });
+  const weekCap = capacity * 5;
+  const heavy = hist.filter(h => h.horas > weekCap).length;
+  const avgDay = hist.reduce((s, h) => s + h.horas, 0) / (26 * 5);
+  const dayLoad = Array(7).fill(0) as number[];
+  live.filter(x => new Date(x.start) >= hist[0].a).forEach(x => { dayLoad[new Date(x.start).getDay()] += (new Date(x.end).getTime() - new Date(x.start).getTime()) / 36e5; });
+  const heaviestDay = dayLoad.indexOf(Math.max(...dayLoad));
+  const [selWeek, setSelWeek] = useState<string | null>(null);
+  const weekItems = (l: string): DetailItem[] => {
+    const h = hist.find(x => x.label === l);
+    if (!h) return [];
+    return h.done.sort((x, y) => completedAtOf(y)!.localeCompare(completedAtOf(x)!)).map(t => ({
+      title: t.title, meta: `${fmtDayHour(completedAtOf(t)!)}${t.effort ? ` · ${t.effort}` : ""}`, color: PROJECT_COLORS[t.project],
+    }));
+  };
 
   const startPause = async (min: number) => {
     stopTimer();
@@ -1051,8 +1070,14 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
         </div>
         <label className="flex items-center gap-2 text-[12px] mt-3" style={{ color: "var(--sub)" }}>
           Capacidade por dia
-          <input type="number" min={1} max={16} inputMode="numeric" value={capacity}
-            onChange={e => setCapacity(Math.min(16, Math.max(1, Number(e.target.value) || 1)))}
+          <input type="number" min={1} max={16} inputMode="numeric" value={capDraft}
+            onChange={e => {
+              // deixa o campo ficar vazio enquanto digita; só aplica números válidos
+              setCapDraft(e.target.value);
+              const n = Number(e.target.value);
+              if (e.target.value !== "" && n >= 1 && n <= 16) setCapacity(n);
+            }}
+            onBlur={() => setCapDraft(String(capacity))}
             className={`${inputCls} w-16`} style={inputStyle} /> horas
         </label>
       </Card>
@@ -1089,6 +1114,29 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
         </ResponsiveContainer>
         </TapArea>
         {selDay && <DetailPanel key={selDay} label={selDay} items={itemsOf(selDay)} onClose={() => setSelDay(null)} />}
+      </Card>
+
+      <Card title="Últimos 6 meses" sub={`Horas registradas por semana; a linha é a sua capacidade semanal (${weekCap}h em 5 dias). Toque numa semana para ver as tarefas.`}>
+        <div className="grid grid-cols-3 gap-2 mb-2">
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Média por dia útil</p><p className="text-base font-bold" style={{ color: "var(--accent)" }}>{fmtMinutes(avgDay * 60)}</p></div>
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Semanas acima</p><p className="text-base font-bold" style={{ color: heavy ? "var(--critical)" : "var(--success)" }}>{heavy} de 26</p></div>
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Dia mais pesado</p><p className="text-base font-bold" style={{ color: "var(--warning)" }}>{dayLoad[heaviestDay] ? WEEKDAYS[heaviestDay] : "—"}</p></div>
+        </div>
+        <TapArea labels={hist.map(h => h.label)} onPick={setSelWeek}>
+          <ResponsiveContainer width="100%" height={140}>
+            <BarChart data={hist} margin={{ top: 4, right: 0, left: -24, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke={c.grid} />
+              <XAxis dataKey="label" tick={c.tick} interval="preserveStartEnd" />
+              <YAxis tick={c.tick} />
+              <Tooltip cursor={{ fill: isDark ? "#ffffff10" : "#00000008" }}
+                content={p => <ChartTip active={p.active} label={p.label} payload={p.payload} items={p.label != null ? weekItems(String(p.label)) : []} style={c.tooltip} />} />
+              <ReferenceLine y={weekCap} stroke="#E4706A" strokeDasharray="4 3" ifOverflow="extendDomain" />
+              <Bar dataKey="horas" fill="#4FAF83" radius={[3, 3, 0, 0]} name="Horas" />
+              <Bar dataKey="tarefas" fill="#4C77E8" radius={[3, 3, 0, 0]} name="Concluídas" />
+            </BarChart>
+          </ResponsiveContainer>
+        </TapArea>
+        {selWeek && <DetailPanel key={selWeek} label={`Semana de ${selWeek}`} items={weekItems(selWeek)} onClose={() => setSelWeek(null)} />}
       </Card>
     </div>
   );

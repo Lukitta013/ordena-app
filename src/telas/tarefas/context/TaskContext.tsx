@@ -499,20 +499,24 @@ export function useTasks() {
   return ctx;
 }
 
-// Dados de exemplo de 6 meses: entram uma vez por aparelho (a flag evita voltar depois de removidos)
-const MOCK_KEY = "ordena-exemplo-6m";
-let mockOnce: ReturnType<typeof buildMock> | null | undefined;
-const pendingMock = () => {
-  if (mockOnce === undefined) mockOnce = localStorage.getItem(MOCK_KEY) ? null : buildMock();
-  return mockOnce;
-};
+// Dados de exemplo de 6 meses: refeitos a cada abertura do app, sempre terminando ontem,
+// para os gráficos (Painel, Bem-estar, Metas, Projeções) estarem sempre com os últimos 6 meses
+let mockOnce: ReturnType<typeof buildMock> | undefined;
+const pendingMock = () => (mockOnce ??= buildMock());
+
+// Tarefas de exemplo em aberto que já venceram voltam para esta semana (mesmo deslocamento do exemplo
+// original a partir de agora), para o Gantt, a agenda e os alertas mostrarem algo atual
+function refreshSeed(t: AppTask): AppTask {
+  const s = SEED.find(x => x.id === t.id);
+  if (!s || isDone(t) || new Date(t.dueDate).getTime() > Date.now()) return t;
+  return { ...t, dueDate: s.dueDate, quadrant: deriveQuadrant(t.priority, s.dueDate) };
+}
 
 export function TaskProvider({ children }: { children: ReactNode }) {
   const [allTasks, setTasks] = useState<AppTask[]>(() => {
     let list: AppTask[];
     try { list = JSON.parse(localStorage.getItem("ordena-tasks") ?? "") as AppTask[]; } catch { list = SEED; }
-    const mock = pendingMock();
-    if (mock) list = [...list.filter(t => !isMock(t.id)), ...mock.tasks];
+    list = [...list.filter(t => !isMock(t.id)).map(refreshSeed), ...pendingMock().tasks];
     // Tarefas de antes da data de criação: usa o "Criou" do histórico ou a última alteração
     const hist = load<Activity[]>("ordena-historico", []);
     return list.map(t => t.createdAt ? t : {
@@ -528,8 +532,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   // Histórico de atividades (US12): as 200 mais recentes ficam salvas no aparelho
   const [history, setHistory] = useState<Activity[]>(() => {
     const real = load<Activity[]>("ordena-historico", []);
-    const mock = pendingMock();
-    return mock ? [...real.filter(h => !isMock(h.id)), ...mock.history].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_MAX) : real;
+    return [...real.filter(h => !isMock(h.id)), ...pendingMock().history].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_MAX);
   });
   useEffect(() => { localStorage.setItem("ordena-historico", JSON.stringify(history)); }, [history]);
   const log = useCallback((action: string, title: string) =>
@@ -582,10 +585,8 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   // ── Tempo (US16) ──
   const [sessions, setSessions] = useState<TimeSession[]>(() => {
     const real = load<TimeSession[]>("ordena-tempo", []);
-    const mock = pendingMock();
-    return mock ? [...mock.sessions, ...real.filter(s => !isMock(s.id))] : real;
+    return [...pendingMock().sessions, ...real.filter(s => !isMock(s.id))];
   });
-  useEffect(() => { localStorage.setItem(MOCK_KEY, "1"); }, []);
   const hasMock = useMemo(() => allTasks.some(t => isMock(t.id)), [allTasks]);
   const removeMock = useCallback(() => {
     setTasks(prev => prev.filter(t => !isMock(t.id)));
