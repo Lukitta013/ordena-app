@@ -2,6 +2,9 @@ import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   CheckSquare, Folder, Calendar, BarChart2, Settings, Sun, Moon, Monitor, Trash2, Pencil, ChevronLeft, ChevronRight, ArrowLeft, Plus, LogOut, MapPin, Repeat, AlertCircle, Link2, TrendingUp, Clock, Heart, Target, HardDrive, Wrench, Copy, Search, Moon as MoonIcon, Map as MapIcon, Camera,
 } from "lucide-react";
+import { Capacitor } from "@capacitor/core";
+import { Camera as CameraPlugin, CameraResultType, CameraSource } from "@capacitor/camera";
+import { loadProfile, saveProfile, initialOf, type Profile } from "./perfil";
 import TarefasHome, { TaskCard, TaskDetailModal } from "./telas/tarefas";
 import {
   TaskProvider, useTasks, isDone, isOverdue, sameDay,
@@ -608,69 +611,119 @@ function AnalisesScreen({ theme }: { theme: "dark" | "light" }) {
   );
 }
 
-// ── Foto de perfil ────────────────────────────────────────────────
-// A câmera/galeria do Android abre pelo seletor de arquivo; a foto é reduzida para 256px e fica salva no aparelho.
+// ── Perfil: foto, nome e e-mail ───────────────────────────────────
+// No Android a foto vem do plugin de câmera (pede a permissão e oferece Câmera ou Galeria);
+// no navegador usa o seletor de arquivo. A foto é reduzida para 256px e fica salva no aparelho.
 const PHOTO_KEY = "ordena-foto-perfil";
 
-function shrinkImage(file: File, size = 256): Promise<string> {
+function shrinkImage(src: string, size = 256): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    const url = URL.createObjectURL(file);
     img.onload = () => {
       const side = Math.min(img.width, img.height);
       const c = document.createElement("canvas");
       c.width = c.height = size;
       // recorte quadrado no centro
       c.getContext("2d")!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
-      URL.revokeObjectURL(url);
       resolve(c.toDataURL("image/jpeg", 0.85));
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("imagem inválida")); };
-    img.src = url;
+    img.onerror = () => reject(new Error("imagem inválida"));
+    img.src = src;
   });
 }
 
-function ProfilePhoto() {
+function ProfileCard() {
   const { notify } = useTasks();
   const [photo, setPhoto] = useState(() => localStorage.getItem(PHOTO_KEY));
+  const [profile, setProfile] = useState(loadProfile);
+  const [edit, setEdit] = useState<Profile | null>(null);
   const [menu, setMenu] = useState(false);
-  const cameraRef = useRef<HTMLInputElement>(null);
-  const galleryRef = useRef<HTMLInputElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
-  const pick = async (f: File | undefined) => {
-    setMenu(false);
-    if (!f) return;
+  const usePhoto = async (src: string) => {
     try {
-      const data = await shrinkImage(f);
+      const data = await shrinkImage(src);
       localStorage.setItem(PHOTO_KEY, data);
       setPhoto(data);
       notify("✓ Foto de perfil atualizada");
     } catch { notify("Não foi possível usar essa imagem."); }
-    if (cameraRef.current) cameraRef.current.value = "";
-    if (galleryRef.current) galleryRef.current.value = "";
+  };
+  const pickNative = async (source: CameraSource) => {
+    setMenu(false);
+    try {
+      const perm = await CameraPlugin.requestPermissions({ permissions: source === CameraSource.Camera ? ["camera"] : ["photos"] });
+      if (source === CameraSource.Camera && perm.camera === "denied") { notify("Permita o acesso à câmera nas configurações do Android."); return; }
+      const img = await CameraPlugin.getPhoto({ source, resultType: CameraResultType.DataUrl, quality: 85, width: 512, correctOrientation: true });
+      if (img.dataUrl) await usePhoto(img.dataUrl);
+    } catch (e) {
+      // cancelar a câmera/galeria também cai aqui: só avisa se foi outro erro
+      if (!String(e).toLowerCase().includes("cancel")) notify("Não foi possível abrir a câmera.");
+    }
+  };
+  const pickFile = async (f: File | undefined) => {
+    setMenu(false);
+    if (f) { const url = URL.createObjectURL(f); await usePhoto(url); URL.revokeObjectURL(url); }
+    if (fileRef.current) fileRef.current.value = "";
   };
   const remove = () => { localStorage.removeItem(PHOTO_KEY); setPhoto(null); setMenu(false); };
-  const item = "w-full text-left px-3 py-2 text-[13px]";
+  const save = () => {
+    if (!edit) return;
+    const p = { name: edit.name.trim(), email: edit.email.trim() };
+    saveProfile(p);
+    setProfile(p);
+    setEdit(null);
+  };
+  const native = Capacitor.isNativePlatform();
+  const item = "w-full text-left px-3 py-2.5 text-[13px]";
+  const field = "w-full text-[13px] px-3 py-2 rounded-lg outline-none";
+  const fieldSt = { background: "var(--sunken)", border: "1px solid var(--border)", color: "var(--text)" };
 
   return (
-    <div className="relative flex-none">
-      <button onClick={() => setMenu(m => !m)} aria-label="Trocar foto de perfil"
-        className="w-14 h-14 rounded-full flex items-center justify-center overflow-hidden" style={{ background: "var(--accent)" }}>
-        {photo ? <img src={photo} alt="Foto de perfil" className="w-full h-full object-cover" /> : <span className="text-white font-bold text-xl">L</span>}
-      </button>
-      <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full flex items-center justify-center pointer-events-none"
-        style={{ background: "var(--surface)", border: "2px solid var(--accent)", color: "var(--accent)" }}>
-        <Camera size={12} />
-      </span>
+    <div className="mx-4 rounded-xl p-4 mb-4" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
+      <div className="flex items-center gap-4">
+        <div className="relative flex-none">
+          <button onClick={() => setMenu(m => !m)} aria-label="Trocar foto de perfil"
+            className="w-16 h-16 rounded-full flex items-center justify-center overflow-hidden" style={{ background: "var(--accent)" }}>
+            {photo ? <img src={photo} alt="Foto de perfil" className="w-full h-full object-cover" /> : <span className="text-white font-bold text-2xl">{initialOf(profile)}</span>}
+          </button>
+          <button onClick={() => setMenu(m => !m)} aria-label="Trocar foto de perfil"
+            className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full flex items-center justify-center"
+            style={{ background: "var(--accent)", border: "2px solid var(--surface)", color: "#fff" }}>
+            <Camera size={14} />
+          </button>
+        </div>
+        <div className="flex-1 min-w-0">
+          <p className="font-semibold text-[16px] truncate" style={{ color: profile.name ? "var(--text)" : "var(--tertiary)" }}>{profile.name || "Seu nome"}</p>
+          <p className="text-[13px] truncate" style={{ color: "var(--sub)" }}>{profile.email || "Adicione seu e-mail"}</p>
+        </div>
+        <button onClick={() => setEdit(profile)} aria-label="Editar perfil" className="p-2 rounded-lg flex-none" style={{ color: "var(--sub)" }}>
+          <Pencil size={16} />
+        </button>
+      </div>
       {menu && (
-        <div className="absolute left-0 top-16 z-20 w-44 rounded-xl overflow-hidden shadow-lg" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
-          <button className={item} style={{ color: "var(--text)" }} onClick={() => cameraRef.current?.click()}>Tirar foto</button>
-          <button className={item} style={{ color: "var(--text)", borderTop: "1px solid var(--border)" }} onClick={() => galleryRef.current?.click()}>Escolher da galeria</button>
+        <div className="mt-3 rounded-xl overflow-hidden" style={{ background: "var(--sunken)", border: "1px solid var(--border)" }}>
+          {native ? (
+            <>
+              <button className={item} style={{ color: "var(--text)" }} onClick={() => pickNative(CameraSource.Camera)}>Tirar foto</button>
+              <button className={item} style={{ color: "var(--text)", borderTop: "1px solid var(--border)" }} onClick={() => pickNative(CameraSource.Photos)}>Escolher da galeria</button>
+            </>
+          ) : (
+            <button className={item} style={{ color: "var(--text)" }} onClick={() => fileRef.current?.click()}>Escolher imagem</button>
+          )}
           {photo && <button className={item} style={{ color: "var(--critical)", borderTop: "1px solid var(--border)" }} onClick={remove}>Remover foto</button>}
         </div>
       )}
-      <input ref={cameraRef} type="file" accept="image/*" capture="user" className="hidden" onChange={e => pick(e.target.files?.[0])} />
-      <input ref={galleryRef} type="file" accept="image/*" className="hidden" onChange={e => pick(e.target.files?.[0])} />
+      {edit && (
+        <div className="mt-3 space-y-2">
+          <input autoFocus placeholder="Nome" value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} className={field} style={fieldSt} />
+          <input type="email" placeholder="E-mail" value={edit.email} onChange={e => setEdit({ ...edit, email: e.target.value })} className={field} style={fieldSt} />
+          <div className="flex gap-2">
+            <button onClick={() => setEdit(null)} className="px-4 py-2 rounded-lg text-[12px]" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>Cancelar</button>
+            <button onClick={save} className="flex-1 py-2 rounded-lg text-[12px] font-semibold text-white" style={{ background: "var(--accent)" }}>Salvar</button>
+          </div>
+        </div>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={e => pickFile(e.target.files?.[0])} />
     </div>
   );
 }
@@ -701,23 +754,7 @@ function AjustesScreen({
         <h1 className="font-semibold text-[22px]" style={{ color: "var(--text)" }}>Ajustes</h1>
       </div>
 
-      {/* Profile card */}
-      <div
-        className="mx-4 rounded-xl p-4 flex items-center gap-4 mb-4"
-        style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
-      >
-        <ProfilePhoto />
-        <div>
-          <p className="font-semibold text-[16px]" style={{ color: "var(--text)" }}>Lucas Inacio de Carvalho</p>
-          <p className="text-[13px]" style={{ color: "var(--sub)" }}>lucas@email.com</p>
-          <span
-            className="font-mono text-[11px] px-1.5 py-0.5 rounded border mt-1 inline-block"
-            style={{ color: "var(--accent)", borderColor: "var(--accent)", opacity: 0.7 }}
-          >
-            Plano Gratuito
-          </span>
-        </div>
-      </div>
+      <ProfileCard />
 
       {/* Aparência */}
       <Block title="Aparência">
@@ -767,7 +804,7 @@ function AjustesScreen({
 
       {/* App version */}
       <p className="text-center mt-4 font-mono text-[11px]" style={{ color: "var(--border)" }}>
-        Ordena v1.0 · Lucas Inacio de Carvalho
+        Ordena v1.0
       </p>
     </div>
   );
@@ -801,7 +838,7 @@ function Sidebar({
       {/* Logo */}
       <div className="px-5 pt-6 pb-4" style={{ borderBottom: "1px solid var(--border)" }}>
         <p className="font-serif text-[22px]" style={{ color: "var(--text)", letterSpacing: "-0.3px" }}>Ordena</p>
-        <p className="text-[12px] mt-0.5" style={{ color: "var(--tertiary)" }}>Lucas Inacio de Carvalho</p>
+        <p className="text-[12px] mt-0.5" style={{ color: "var(--tertiary)" }}>{loadProfile().name}</p>
       </div>
 
       {/* Nav items */}

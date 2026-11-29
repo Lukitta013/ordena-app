@@ -4,6 +4,7 @@ import {
   Fingerprint, CloudOff, AlertCircle, RefreshCw, CheckCircle,
   User, X,
 } from "lucide-react";
+import { rememberLogin } from "../../perfil";
 
 // ── Types ─────────────────────────────────────────────────────────
 
@@ -304,6 +305,7 @@ export function LoginScreen({
     setVariant("loading");
     setTimeout(() => {
       if (email === "lucas@email.com" && password === "senha123") {
+        rememberLogin({ email: email.trim() });
         onLogin();
       } else {
         setVariant("error-credential");
@@ -628,6 +630,7 @@ export function CreateAccountScreen({
     if (password !== confirm) e.confirm = "As senhas não coincidem";
     if (!agreed) e.agreed = "Você precisa aceitar os termos para continuar";
     if (Object.keys(e).length) { setErrors(e); return; }
+    rememberLogin({ name: name.trim(), email: email.trim() });
     onDone();
   };
 

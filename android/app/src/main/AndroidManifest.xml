@@ -52,6 +52,9 @@
 
     <!-- US10: anexos (foto pela câmera e gravação de áudio) -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Galeria para a foto de perfil (@capacitor/camera) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
