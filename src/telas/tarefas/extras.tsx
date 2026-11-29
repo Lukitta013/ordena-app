@@ -153,7 +153,7 @@ export function LocationSection({ task }: { task: AppTask }) {
 
 // ── Repetição (US13) ──────────────────────────────────────────────
 
-const FREQS: Recurrence["freq"][] = ["Diária", "Semanal", "Mensal"];
+const FREQS: Recurrence["freq"][] = ["Diária", "Dias úteis", "Semanal", "Mensal"];
 
 export function RecurrenceSection({ task }: { task: AppTask }) {
   const { updateTask } = useTasks();
@@ -163,11 +163,11 @@ export function RecurrenceSection({ task }: { task: AppTask }) {
 
   return (
     <Section icon={Repeat} title="Repetir">
-      <div className="flex gap-1.5">
+      <div className="grid grid-cols-5 gap-1">
         {[undefined, ...FREQS].map(f => {
           const active = rec?.freq === f;
           return (
-            <button key={f ?? "nao"} onClick={() => setRec(f ? { ...rec, freq: f } : undefined)} className="flex-1 text-xs py-1.5 rounded-xl"
+            <button key={f ?? "nao"} onClick={() => setRec(f ? { ...rec, freq: f } : undefined)} className="text-[11px] py-1.5 rounded-xl leading-tight"
               style={active || (!f && !rec) ? { background: "var(--accent)", color: "#fff" } : { border: "1px solid var(--border)", color: "var(--sub)" }}>
               {f ?? "Não"}
             </button>
@@ -184,7 +184,7 @@ export function RecurrenceSection({ task }: { task: AppTask }) {
             vezes (vazio = sempre)
           </label>
           <p className="text-[11px] mt-1.5" style={{ color: "var(--tertiary)" }}>
-            {rec.left === 0 ? "Esta é a última vez." : `Ao concluir, a próxima é criada para ${next}.`}
+            {rec.paused ? "Repetição pausada: ao concluir, nenhuma nova é criada." : rec.left === 0 ? "Esta é a última vez." : `Ao concluir, a próxima é criada para ${next}.`}
           </p>
         </>
       )}

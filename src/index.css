@@ -90,3 +90,6 @@
 ::-webkit-scrollbar-thumb:hover { background: var(--accent); }
 .scrollbar-hide::-webkit-scrollbar { display: none; }
 .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+
+/* Gráficos: sem contorno de foco ao tocar */
+.recharts-wrapper:focus, .recharts-surface:focus, .recharts-wrapper *:focus { outline: none; }

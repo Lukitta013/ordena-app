@@ -1,10 +1,13 @@
 import { useState, useEffect } from "react";
 import {
   MapPin, Copy, Bell, Search, RefreshCw, CheckCircle2, Mail, Repeat, BookmarkPlus, Trash2, Plus, LocateFixed,
-  Archive, ArchiveRestore, History, Download,
+  Archive, ArchiveRestore, History, Download, Play, Pause,
 } from "lucide-react";
 import { Geolocation, type Position } from "@capacitor/geolocation";
-import { useTasks, isDone, deriveQuadrant, toLocalInput, FALLBACK_CATEGORY } from "./tarefas/context/TaskContext";
+import {
+  useTasks, isDone, isOverdue, deriveQuadrant, toLocalInput, nextDue, completedAtOf, FALLBACK_CATEGORY, PROJECT_COLORS,
+  type AppTask, type Recurrence,
+} from "./tarefas/context/TaskContext";
 import { fuzzyMatch } from "./tarefas/utils/busca";
 import { parseEmail } from "./tarefas/utils/email";
 import {
@@ -314,6 +317,8 @@ export function AlertsSection({ isDark }: { isDark: boolean }) {
   const card = isDark ? "bg-slate-800/60 border-slate-700/50" : "bg-white border-slate-200";
   const text = isDark ? "text-slate-100" : "text-slate-900";
   const { tasks } = useTasks();
+  const [openId, setOpenId] = useState<string | null>(null);
+  const openTask = tasks.find(t => t.id === openId);
   // Régua fixa de níveis; a lista abaixo usa o nível de cada tarefa real
   const urgencyLevels = [
     { label: "7 dias", maxH: 168, color: "bg-emerald-500", text: "text-emerald-400", pct: 20 },
@@ -357,17 +362,18 @@ export function AlertsSection({ isDark }: { isDark: boolean }) {
         {upcoming.map(({ t, h }) => {
           const u = levelOf(h) ?? urgencyLevels[4];
           return (
-            <div key={t.id} className={`flex items-center gap-3 px-3 py-2.5 rounded-xl border ${h <= 2 ? "border-rose-500/30 bg-rose-500/10" : h <= 24 ? "border-orange-500/20 bg-orange-500/5" : isDark ? "border-slate-700/50 bg-slate-800/40" : "border-slate-200 bg-white"}`}>
+            <button key={t.id} onClick={() => setOpenId(t.id)} className={`w-full text-left flex items-center gap-3 px-3 py-2.5 rounded-xl border ${h <= 2 ? "border-rose-500/30 bg-rose-500/10" : h <= 24 ? "border-orange-500/20 bg-orange-500/5" : isDark ? "border-slate-700/50 bg-slate-800/40" : "border-slate-200 bg-white"}`}>
               <div className={`w-2 h-2 rounded-full flex-none ${u.color}`} />
               <div className="flex-1 min-w-0">
                 <p className={`text-xs font-medium ${text} truncate`}>{t.title}</p>
               </div>
               <span className={`text-[10px] font-mono ${u.text} flex-none whitespace-nowrap`}>{fmtLeft(h)}</span>
-            </div>
+            </button>
           );
         })}
       </div>
-
+      {upcoming.length > 0 && <p className="text-[11px] px-1" style={{ color: "var(--tertiary)" }}>Toque numa tarefa para abrir e editar. Na notificação, use "Concluir" ou "Adiar 1 dia" sem abrir o app.</p>}
+      {openTask && <TaskDetailModal task={openTask} isDark={isDark} onClose={() => setOpenId(null)} />}
     </div>
   );
 }
@@ -433,6 +439,7 @@ export function SearchSection({ isDark }: { isDark: boolean }) {
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const all = [...tasks, ...archivedTasks];
   const results = q.trim().length >= 2
     ? all.filter(t => fuzzyMatch(q, [t.title, t.description, t.project, ...(t.tags ?? []), ...(t.notes ?? []).map(n => n.text)].join(" ")))
@@ -479,7 +486,7 @@ export function SearchSection({ isDark }: { isDark: boolean }) {
         </div>
         <p className="text-[12px] mb-1" style={{ color: "var(--tertiary)" }}>Arquivar tira a tarefa da lista, da agenda e dos alertas sem apagar. Use o botão de arquivo no detalhe da tarefa.</p>
         {archivedTasks.length === 0 && <p className="text-[12px] py-2" style={{ color: "var(--sub)" }}>Nenhuma tarefa arquivada.</p>}
-        {archivedTasks.map(t => (
+        {(showArchived ? archivedTasks : archivedTasks.slice(0, 5)).map(t => (
           <div key={t.id} className="flex items-center gap-2 py-2.5 last:border-0" style={rowStyle}>
             <div className="flex-1 min-w-0">
               <p className="text-[13px] font-medium truncate" style={{ color: "var(--text)" }}>{t.title}</p>
@@ -490,6 +497,11 @@ export function SearchSection({ isDark }: { isDark: boolean }) {
             </button>
           </div>
         ))}
+        {archivedTasks.length > 5 && (
+          <button onClick={() => setShowArchived(s => !s)} className="w-full text-[12px] pt-2" style={{ color: "var(--accent)" }}>
+            {showArchived ? "Mostrar menos" : `Ver todas (${archivedTasks.length})`}
+          </button>
+        )}
       </div>
 
       <div className={card} style={cardStyle}>
@@ -517,15 +529,51 @@ export function SearchSection({ isDark }: { isDark: boolean }) {
 }
 
 // ── Recorrentes e e-mail → tarefa (US13) ──────────────────────────
+const REC_FREQS: Recurrence["freq"][] = ["Diária", "Dias úteis", "Semanal", "Mensal"];
+type RoutineForm = { title: string; freq: Recurrence["freq"]; time: string; project: string; effort: string };
+
 export function RecurSection({ isDark }: { isDark: boolean }) {
-  const { tasks, createTask } = useTasks();
+  const { tasks, archivedTasks, categories, createTask, updateTask } = useTasks();
   const [openId, setOpenId] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [draft, setDraft] = useState<{ title: string; dueDate: string; body: string } | null>(null);
-  const recurring = tasks.filter(t => t.recurrence && !isDone(t));
+  const [form, setForm] = useState<RoutineForm | null>(null);
+  const recurring = tasks.filter(t => t.recurrence && !isDone(t)).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const doneAll = [...tasks, ...archivedTasks].filter(isDone);
   const open = tasks.find(t => t.id === openId);
   const inp = "w-full text-[13px] px-3 py-2 rounded-lg outline-none";
   const inpStyle = { background: "var(--sunken)", border: "1px solid var(--border)", color: "var(--text)" };
+  const dm = (iso: string) => new Date(iso).toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "2-digit" }).replace(".", "");
+
+  // Próximas datas: a atual e as 2 seguintes
+  const upcoming = (t: AppTask) => {
+    const out = [t.dueDate];
+    for (let i = 0; i < 2; i++) out.push(nextDue(out[out.length - 1], t.recurrence!.freq));
+    return out;
+  };
+  // Constância: vezes concluídas e quantas dentro do prazo (pelo título, já que cada ocorrência é uma tarefa)
+  const statsOf = (t: AppTask) => {
+    const past = doneAll.filter(x => x.title === t.title);
+    const onTime = past.filter(x => new Date(completedAtOf(x)!).getTime() <= new Date(x.dueDate).getTime()).length;
+    return { n: past.length, onTime };
+  };
+
+  const createRoutine = () => {
+    if (!form || !form.title.trim()) return;
+    const [h, m] = form.time.split(":").map(Number);
+    const d = new Date();
+    d.setHours(h || 0, m || 0, 0, 0);
+    let dueDate = toLocalInput(d);
+    // Se o horário de hoje já passou (ou hoje não vale, no caso de dias úteis), começa na próxima
+    const weekend = d.getDay() === 0 || d.getDay() === 6;
+    if (d.getTime() <= Date.now() || (form.freq === "Dias úteis" && weekend)) dueDate = nextDue(dueDate, form.freq);
+    const id = createTask({
+      title: form.title.trim(), description: "", project: form.project, priority: "Média", status: "Pendente",
+      dueDate, effort: form.effort, quadrant: deriveQuadrant("Média", dueDate), subtasks: [], recurrence: { freq: form.freq },
+    });
+    setForm(null);
+    setOpenId(id);
+  };
 
   const create = () => {
     if (!draft || !draft.title.trim()) return;
@@ -541,26 +589,76 @@ export function RecurSection({ isDark }: { isDark: boolean }) {
   return (
     <div className="space-y-3">
       <div className={card} style={cardStyle}>
-        <p className="text-[13px] font-semibold mb-0.5 flex items-center gap-1.5" style={{ color: "var(--text)" }}><Repeat size={13} /> Tarefas recorrentes</p>
-        <p className="text-[12px] mb-1" style={{ color: "var(--tertiary)" }}>No detalhe da tarefa, em "Repetir", escolha diária, semanal ou mensal. Ao concluir, a próxima é criada sozinha.</p>
-        {recurring.length === 0 && <p className="text-[12px] py-2" style={{ color: "var(--sub)" }}>Nenhuma tarefa em aberto se repete.</p>}
-        {recurring.map(t => (
-          <button key={t.id} onClick={() => setOpenId(t.id)} className="w-full flex items-center gap-2 py-2.5 text-left last:border-0" style={rowStyle}>
-            <div className="flex-1 min-w-0">
-              <p className="text-[13px] font-medium truncate" style={{ color: "var(--text)" }}>{t.title}</p>
-              <p className="text-[11px]" style={{ color: "var(--sub)" }}>
-                {t.recurrence!.freq}{t.recurrence!.left !== undefined ? ` · mais ${t.recurrence!.left} vez${t.recurrence!.left === 1 ? "" : "es"}` : ""}
-              </p>
+        <p className="text-[13px] font-semibold mb-0.5 flex items-center gap-1.5" style={{ color: "var(--text)" }}><Repeat size={13} /> Suas rotinas</p>
+        <p className="text-[12px] mb-1" style={{ color: "var(--tertiary)" }}>Tarefas que se repetem. Ao concluir uma, a próxima é criada sozinha com as subtarefas zeradas.</p>
+        {recurring.length === 0 && <p className="text-[12px] py-2" style={{ color: "var(--sub)" }}>Nenhuma rotina ainda. Crie uma abaixo ou escolha "Repetir" no detalhe de uma tarefa.</p>}
+        {recurring.map(t => {
+          const rec = t.recurrence!;
+          const st = statsOf(t);
+          const late = isOverdue(t);
+          return (
+            <div key={t.id} className="py-2.5 last:border-0" style={{ ...rowStyle, opacity: rec.paused ? 0.6 : 1 }}>
+              <div className="flex items-center gap-2">
+                <button aria-label={`Concluir ${t.title}`} onClick={() => updateTask(t.id, { status: "Concluída" })}
+                  className="w-6 h-6 rounded-full flex items-center justify-center flex-none" style={{ border: `2px solid ${PROJECT_COLORS[t.project] ?? "var(--accent)"}` }} />
+                <button onClick={() => setOpenId(t.id)} className="flex-1 min-w-0 text-left">
+                  <p className="text-[13px] font-medium truncate" style={{ color: "var(--text)" }}>{t.title}</p>
+                  <p className="text-[11px]" style={{ color: late ? "var(--critical)" : "var(--sub)" }}>
+                    {rec.paused ? "Pausada" : rec.freq}{rec.left !== undefined ? ` · mais ${rec.left} vez${rec.left === 1 ? "" : "es"}` : ""}
+                    {" · "}{late ? "atrasada" : "próxima"} {dm(t.dueDate)} {new Date(t.dueDate).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                </button>
+                <button onClick={() => updateTask(t.id, { recurrence: { ...rec, paused: !rec.paused } })} className={smallBtn} style={smallBtnStyle}>
+                  {rec.paused ? <><Play size={11} /> Retomar</> : <><Pause size={11} /> Pausar</>}
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 mt-1.5 pl-8 flex-wrap">
+                {!rec.paused && upcoming(t).map((d, i) => (
+                  <span key={d} className="text-[10px] font-mono px-1.5 py-0.5 rounded" style={{ background: "var(--sunken)", color: i === 0 ? "var(--accent)" : "var(--tertiary)" }}>{dm(d)}</span>
+                ))}
+                {st.n > 0 && (
+                  <span className="text-[10px] ml-auto inline-flex items-center gap-1" style={{ color: "var(--success)" }}>
+                    <CheckCircle2 size={11} /> {st.n}× feita · {Math.round((st.onTime / st.n) * 100)}% no prazo
+                  </span>
+                )}
+              </div>
             </div>
-            <span className="text-[11px] font-mono flex-none" style={{ color: "var(--tertiary)" }}>
-              {new Date(t.dueDate).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })}
-            </span>
+          );
+        })}
+        {form ? (
+          <div className="mt-3 space-y-2">
+            <input autoFocus className={inp} style={inpStyle} placeholder="Ex: Tomar creatina, Revisar a matéria do dia" value={form.title}
+              onChange={e => setForm({ ...form, title: e.target.value })} />
+            <div className="grid grid-cols-4 gap-1">
+              {REC_FREQS.map(f => (
+                <button key={f} onClick={() => setForm({ ...form, freq: f })} className="text-[11px] py-1.5 rounded-lg"
+                  style={form.freq === f ? { background: "var(--accent)", color: "#fff" } : { border: "1px solid var(--border)", color: "var(--sub)" }}>{f}</button>
+              ))}
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <input type="time" aria-label="Horário" className={inp} style={inpStyle} value={form.time} onChange={e => setForm({ ...form, time: e.target.value })} />
+              <select aria-label="Categoria" className={inp} style={inpStyle} value={form.project} onChange={e => setForm({ ...form, project: e.target.value })}>
+                {categories.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+              <input aria-label="Esforço" placeholder="Esforço: 30m" className={inp} style={inpStyle} value={form.effort} onChange={e => setForm({ ...form, effort: e.target.value })} />
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => setForm(null)} className="px-4 py-2 rounded-xl text-[12px]" style={{ border: "1px solid var(--border)", color: "var(--sub)" }}>Cancelar</button>
+              <button onClick={createRoutine} disabled={!form.title.trim()} className="flex-1 py-2 rounded-xl text-[12px] font-semibold disabled:opacity-40" style={{ background: "var(--accent)", color: "#fff" }}>
+                Criar rotina
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button onClick={() => setForm({ title: "", freq: "Diária", time: "08:00", project: categories[0]?.name ?? FALLBACK_CATEGORY, effort: "" })}
+            className="w-full mt-2 py-2 rounded-xl text-[12px] font-semibold flex items-center justify-center gap-1.5" style={{ border: "1px dashed var(--accent)", color: "var(--accent)" }}>
+            <Plus size={13} /> Nova rotina
           </button>
-        ))}
+        )}
       </div>
 
       <div className={card} style={cardStyle}>
-        <p className="text-[13px] font-semibold mb-0.5 flex items-center gap-1.5" style={{ color: "var(--text)" }}><Mail size={13} /> E-mail → tarefa</p>
+        <p className="text-[13px] font-semibold mb-0.5 flex items-center gap-1.5" style={{ color: "var(--text)" }}><Mail size={13} /> Transformar e-mail em tarefa</p>
         <p className="text-[12px] mb-2" style={{ color: "var(--tertiary)" }}>Copie o e-mail (assunto e texto) e cole aqui. O Ordena usa o assunto como título e procura o prazo no texto.</p>
         {!draft ? (
           <>

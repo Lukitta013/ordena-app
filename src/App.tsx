@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
-  CheckSquare, Folder, Calendar, BarChart2, Settings, Sun, Moon, Monitor, Trash2, Pencil, ChevronLeft, ChevronRight, ArrowLeft, Plus, LogOut, MapPin, Repeat, AlertCircle, Link2, TrendingUp, Clock, Heart, Target, HardDrive, Wrench, Copy, Search, Moon as MoonIcon, Map as MapIcon,
+  CheckSquare, Folder, Calendar, BarChart2, Settings, Sun, Moon, Monitor, Trash2, Pencil, ChevronLeft, ChevronRight, ArrowLeft, Plus, LogOut, MapPin, Repeat, AlertCircle, Link2, TrendingUp, Clock, Heart, Target, HardDrive, Wrench, Copy, Search, Moon as MoonIcon, Map as MapIcon, Camera,
 } from "lucide-react";
 import TarefasHome, { TaskCard, TaskDetailModal } from "./telas/tarefas";
 import {
@@ -10,7 +10,8 @@ import {
 import AuthFlow from "./telas/login";
 import { useLocationReminders } from "./nativo/lembretesLocal";
 import { useCalendarAutoSync } from "./nativo/calendario";
-import { useDeadlineAlerts } from "./nativo/alertasPrazo";
+import { useDeadlineAlerts, useNotificationActions } from "./nativo/alertasPrazo";
+import { useTimerAlert } from "./nativo/cronometro";
 import MapaScreen from "./telas/mapa";
 import {
   GpsSection, DupSection, CalSection,
@@ -130,7 +131,7 @@ const PAGES: Record<string, { title: string; C: React.ComponentType<{ isDark: bo
   tempo:       { title: "Tempo e Estimativas", C: TelemetrySection },
   "bem-estar": { title: "Bem-estar e Carga Diária", C: BurnoutSection },
   metas:       { title: "Metas Pessoais", C: OkrSection },
-  fechamento:  { title: "Fechamento Diário (D+1)", C: DailySection },
+  fechamento:  { title: "Fechamento Diário", C: DailySection },
   // Ajustes
   automacoes:  { title: "Automações", C: RulesSection },
   backup:      { title: "Backup e Exportação", C: BackupSection },
@@ -601,8 +602,75 @@ function AnalisesScreen({ theme }: { theme: "dark" | "light" }) {
         <SectionRow icon={Clock} label="Tempo e Estimativas" sub="Cronômetro e calibração de estimativas" onPress={() => setSubPage("tempo")} />
         <SectionRow icon={Heart} label="Bem-estar e Carga Diária" sub="Carga do dia, sobrecarga e pausas" onPress={() => setSubPage("bem-estar")} />
         <SectionRow icon={Target} label="Metas Pessoais" sub="Progresso diário e semanal" onPress={() => setSubPage("metas")} />
-        <SectionRow icon={MoonIcon} label="Fechamento Diário" sub="Resumo do dia, plano D+1 e checkpoints" onPress={() => setSubPage("fechamento")} />
+        <SectionRow icon={MoonIcon} label="Fechamento Diário" sub="Resumo do dia, plano de amanhã e checkpoints" onPress={() => setSubPage("fechamento")} />
       </Block>
+    </div>
+  );
+}
+
+// ── Foto de perfil ────────────────────────────────────────────────
+// A câmera/galeria do Android abre pelo seletor de arquivo; a foto é reduzida para 256px e fica salva no aparelho.
+const PHOTO_KEY = "ordena-foto-perfil";
+
+function shrinkImage(file: File, size = 256): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const side = Math.min(img.width, img.height);
+      const c = document.createElement("canvas");
+      c.width = c.height = size;
+      // recorte quadrado no centro
+      c.getContext("2d")!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("imagem inválida")); };
+    img.src = url;
+  });
+}
+
+function ProfilePhoto() {
+  const { notify } = useTasks();
+  const [photo, setPhoto] = useState(() => localStorage.getItem(PHOTO_KEY));
+  const [menu, setMenu] = useState(false);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const galleryRef = useRef<HTMLInputElement>(null);
+
+  const pick = async (f: File | undefined) => {
+    setMenu(false);
+    if (!f) return;
+    try {
+      const data = await shrinkImage(f);
+      localStorage.setItem(PHOTO_KEY, data);
+      setPhoto(data);
+      notify("✓ Foto de perfil atualizada");
+    } catch { notify("Não foi possível usar essa imagem."); }
+    if (cameraRef.current) cameraRef.current.value = "";
+    if (galleryRef.current) galleryRef.current.value = "";
+  };
+  const remove = () => { localStorage.removeItem(PHOTO_KEY); setPhoto(null); setMenu(false); };
+  const item = "w-full text-left px-3 py-2 text-[13px]";
+
+  return (
+    <div className="relative flex-none">
+      <button onClick={() => setMenu(m => !m)} aria-label="Trocar foto de perfil"
+        className="w-14 h-14 rounded-full flex items-center justify-center overflow-hidden" style={{ background: "var(--accent)" }}>
+        {photo ? <img src={photo} alt="Foto de perfil" className="w-full h-full object-cover" /> : <span className="text-white font-bold text-xl">L</span>}
+      </button>
+      <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full flex items-center justify-center pointer-events-none"
+        style={{ background: "var(--surface)", border: "2px solid var(--accent)", color: "var(--accent)" }}>
+        <Camera size={12} />
+      </span>
+      {menu && (
+        <div className="absolute left-0 top-16 z-20 w-44 rounded-xl overflow-hidden shadow-lg" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
+          <button className={item} style={{ color: "var(--text)" }} onClick={() => cameraRef.current?.click()}>Tirar foto</button>
+          <button className={item} style={{ color: "var(--text)", borderTop: "1px solid var(--border)" }} onClick={() => galleryRef.current?.click()}>Escolher da galeria</button>
+          {photo && <button className={item} style={{ color: "var(--critical)", borderTop: "1px solid var(--border)" }} onClick={remove}>Remover foto</button>}
+        </div>
+      )}
+      <input ref={cameraRef} type="file" accept="image/*" capture="user" className="hidden" onChange={e => pick(e.target.files?.[0])} />
+      <input ref={galleryRef} type="file" accept="image/*" className="hidden" onChange={e => pick(e.target.files?.[0])} />
     </div>
   );
 }
@@ -638,12 +706,7 @@ function AjustesScreen({
         className="mx-4 rounded-xl p-4 flex items-center gap-4 mb-4"
         style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
       >
-        <div
-          className="w-14 h-14 rounded-full flex items-center justify-center flex-none"
-          style={{ background: "var(--accent)" }}
-        >
-          <span className="text-white font-bold text-xl">L</span>
-        </div>
+        <ProfilePhoto />
         <div>
           <p className="font-semibold text-[16px]" style={{ color: "var(--text)" }}>Lucas Inacio de Carvalho</p>
           <p className="text-[13px]" style={{ color: "var(--sub)" }}>lucas@email.com</p>
@@ -810,9 +873,11 @@ function NativeServices({ onTab }: { onTab: () => void }) {
   const { setFocusTaskId } = useTasks();
   // Toque na notificação de lembrete: vai para Tarefas e abre a tarefa
   const openTask = useCallback((id: string) => { onTab(); setFocusTaskId(id); }, [onTab, setFocusTaskId]);
-  useLocationReminders(openTask);
+  useNotificationActions(openTask);
+  useLocationReminders();
   useCalendarAutoSync();
   useDeadlineAlerts();
+  useTimerAlert();
   return null;
 }
 

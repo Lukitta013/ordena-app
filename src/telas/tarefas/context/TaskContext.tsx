@@ -16,6 +16,7 @@ import {
   toggleSubtask as treeToggle,
   genId,
 } from "../utils/subtaskTree";
+import { buildMock, isMock } from "../utils/mock";
 
 // ── Types ─────────────────────────────────────────────────────────
 
@@ -53,7 +54,7 @@ export type TaskNote = { id: string; text: string; at: string };
 // O conteúdo do arquivo fica no IndexedDB (utils/anexos.ts); aqui só os metadados
 export type Attachment = { id: string; name: string; type: string; size: number; at: string };
 // left: quantas repetições ainda faltam (sem valor = repete para sempre)
-export type Recurrence = { freq: "Diária" | "Semanal" | "Mensal"; left?: number };
+export type Recurrence = { freq: "Diária" | "Dias úteis" | "Semanal" | "Mensal"; left?: number; paused?: boolean };
 export type Activity = { id: string; at: string; action: string; title: string };
 export type TaskLocation = { label: string; lat: number; lng: number; radius: number };
 export type Template = {
@@ -66,7 +67,8 @@ export type Template = {
 export type TimeSession = { id: string; taskId: string; start: string; end: string };
 export type Timer = { taskId: string; start: string };
 // Metas pessoais (US24)
-export type Goal = { id: string; metric: "tarefas" | "horas"; period: "dia" | "semana"; target: number; project?: string };
+export type GoalKind = "saude" | "esporte" | "foco" | "leitura" | "estudo" | "financas" | "sono" | "agua" | "outros";
+export type Goal = { id: string; metric: "tarefas" | "horas"; period: "dia" | "semana"; target: number; project?: string; kind?: GoalKind; name?: string };
 // Automações "se-então" (US26)
 export type RuleTrigger = "criar" | "concluir" | "atrasar";
 export type RuleAction = { kind: "prioridade" | "status" | "tag" | "categoria"; value: string };
@@ -195,9 +197,10 @@ const DEFAULT_RULES: Rule[] = [
   { id: "r3", active: false, trigger: "criar", project: "Trabalho", action: { kind: "status", value: "Em Andamento" } },
 ];
 const DEFAULT_GOALS: Goal[] = [
-  { id: "g1", metric: "tarefas", period: "dia", target: 3 },
-  { id: "g2", metric: "horas", period: "dia", target: 4 },
-  { id: "g3", metric: "tarefas", period: "semana", target: 5, project: "Saúde" },
+  { id: "g1", metric: "tarefas", period: "dia", target: 3, kind: "outros" },
+  { id: "g2", metric: "horas", period: "dia", target: 4, kind: "foco" },
+  { id: "g3", metric: "tarefas", period: "semana", target: 5, project: "Saúde", kind: "saude" },
+  { id: "g4", metric: "tarefas", period: "semana", target: 4, project: "Faculdade", kind: "estudo" },
 ];
 
 // Dependências ainda abertas; ids de tarefas excluídas são ignorados (assim o "Desfazer" não perde nada)
@@ -223,6 +226,7 @@ export function nextDue(dueDate: string, freq: Recurrence["freq"]): string {
   const d = new Date(dueDate);
   do {
     if (freq === "Diária") d.setDate(d.getDate() + 1);
+    else if (freq === "Dias úteis") { do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6); }
     else if (freq === "Semanal") d.setDate(d.getDate() + 7);
     else d.setMonth(d.getMonth() + 1);
   } while (d.getTime() <= Date.now());
@@ -435,6 +439,8 @@ const SEED: AppTask[] = [
 
 // ── Context ───────────────────────────────────────────────────────
 
+const HISTORY_MAX = 500;
+
 type ToastMsg = { id: string; text: string; undoTask?: AppTask };
 
 type TaskCtx = {
@@ -477,6 +483,9 @@ type TaskCtx = {
   // US24
   goals: Goal[];
   setGoals: (g: Goal[]) => void;
+  // Dados de exemplo (6 meses)
+  hasMock: boolean;
+  removeMock: () => void;
   // US26
   rules: Rule[];
   setRules: (r: Rule[]) => void;
@@ -490,10 +499,20 @@ export function useTasks() {
   return ctx;
 }
 
+// Dados de exemplo de 6 meses: entram uma vez por aparelho (a flag evita voltar depois de removidos)
+const MOCK_KEY = "ordena-exemplo-6m";
+let mockOnce: ReturnType<typeof buildMock> | null | undefined;
+const pendingMock = () => {
+  if (mockOnce === undefined) mockOnce = localStorage.getItem(MOCK_KEY) ? null : buildMock();
+  return mockOnce;
+};
+
 export function TaskProvider({ children }: { children: ReactNode }) {
   const [allTasks, setTasks] = useState<AppTask[]>(() => {
     let list: AppTask[];
     try { list = JSON.parse(localStorage.getItem("ordena-tasks") ?? "") as AppTask[]; } catch { list = SEED; }
+    const mock = pendingMock();
+    if (mock) list = [...list.filter(t => !isMock(t.id)), ...mock.tasks];
     // Tarefas de antes da data de criação: usa o "Criou" do histórico ou a última alteração
     const hist = load<Activity[]>("ordena-historico", []);
     return list.map(t => t.createdAt ? t : {
@@ -507,10 +526,14 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   allRef.current = allTasks;
 
   // Histórico de atividades (US12): as 200 mais recentes ficam salvas no aparelho
-  const [history, setHistory] = useState<Activity[]>(() => load("ordena-historico", []));
+  const [history, setHistory] = useState<Activity[]>(() => {
+    const real = load<Activity[]>("ordena-historico", []);
+    const mock = pendingMock();
+    return mock ? [...real.filter(h => !isMock(h.id)), ...mock.history].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_MAX) : real;
+  });
   useEffect(() => { localStorage.setItem("ordena-historico", JSON.stringify(history)); }, [history]);
   const log = useCallback((action: string, title: string) =>
-    setHistory(prev => [{ id: genId(), at: new Date().toISOString(), action, title }, ...prev].slice(0, 200)), []);
+    setHistory(prev => [{ id: genId(), at: new Date().toISOString(), action, title }, ...prev].slice(0, HISTORY_MAX)), []);
   const [toast, setToast] = useState<ToastMsg | null>(null);
   const [categories, setCategories] = useState<Category[]>(() => load("ordena-categorias", DEFAULT_CATEGORIES));
   const [statuses, setStatuses] = useState<StatusDef[]>(() => load("ordena-status", DEFAULT_STATUSES));
@@ -557,7 +580,18 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
 
   // ── Tempo (US16) ──
-  const [sessions, setSessions] = useState<TimeSession[]>(() => load("ordena-tempo", []));
+  const [sessions, setSessions] = useState<TimeSession[]>(() => {
+    const real = load<TimeSession[]>("ordena-tempo", []);
+    const mock = pendingMock();
+    return mock ? [...mock.sessions, ...real.filter(s => !isMock(s.id))] : real;
+  });
+  useEffect(() => { localStorage.setItem(MOCK_KEY, "1"); }, []);
+  const hasMock = useMemo(() => allTasks.some(t => isMock(t.id)), [allTasks]);
+  const removeMock = useCallback(() => {
+    setTasks(prev => prev.filter(t => !isMock(t.id)));
+    setSessions(prev => prev.filter(s => !isMock(s.id) && !isMock(s.taskId)));
+    setHistory(prev => prev.filter(h => !isMock(h.id)));
+  }, []);
   const [timer, setTimer] = useState<Timer | null>(() => load("ordena-cronometro", null));
   useEffect(() => { localStorage.setItem("ordena-tempo", JSON.stringify(sessions)); }, [sessions]);
   useEffect(() => { localStorage.setItem("ordena-cronometro", JSON.stringify(timer)); }, [timer]);
@@ -568,7 +602,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     if (!cur) return;
     // Sessões de menos de 1 minuto não contam
     if (Date.now() - new Date(cur.start).getTime() >= 6e4)
-      setSessions(prev => [...prev, { id: genId(), taskId: cur.taskId, start: cur.start, end: new Date().toISOString() }].slice(-2000));
+      setSessions(prev => [...prev, { id: genId(), taskId: cur.taskId, start: cur.start, end: new Date().toISOString() }].slice(-4000));
     timerRef.current = null;
     setTimer(null);
   }, []);
@@ -650,7 +684,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     // Tarefa recorrente (US13): concluir cria a próxima ocorrência, sem anexos nem dependências
     const rec = old.recurrence;
     let next: AppTask | null = null;
-    if (concluding && rec && (rec.left ?? 1) > 0) {
+    if (concluding && rec && !rec.paused && (rec.left ?? 1) > 0) {
       const dueDate = nextDue(old.dueDate, rec.freq);
       next = {
         ...old, id: `task-${genId()}`, status: "Pendente", dueDate, quadrant: deriveQuadrant(old.priority, dueDate),
@@ -768,7 +802,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       templates, saveTemplate, removeTemplate, createFromTemplate,
       focusTaskId, setFocusTaskId,
       sessions, timer, startTimer, stopTimer: closeTimer, addTime, removeSession,
-      goals, setGoals, rules, setRules,
+      goals, setGoals, rules, setRules, hasMock, removeMock,
     }}>
       {children}
     </Ctx.Provider>

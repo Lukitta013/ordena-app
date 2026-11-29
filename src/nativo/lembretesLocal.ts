@@ -28,20 +28,12 @@ async function notifyNative(t: AppTask) {
 
 // shortcut: o monitoramento roda com o app aberto (primeiro plano); geofencing em segundo plano exigiria
 // um plugin de localização em background e a permissão ACCESS_BACKGROUND_LOCATION
-export function useLocationReminders(onOpenTask: (id: string) => void) {
+// O toque na notificação é tratado em useNotificationActions (alertasPrazo.ts)
+export function useLocationReminders() {
   const { tasks, notify } = useTasks();
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const active = tasks.some(t => t.location && !isDone(t));
-
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    const sub = LocalNotifications.addListener("localNotificationActionPerformed", e => {
-      const id = e.notification.extra?.taskId;
-      if (id) onOpenTask(id);
-    });
-    return () => { sub.then(s => s.remove()); };
-  }, [onOpenTask]);
 
   useEffect(() => {
     if (!active) return;
