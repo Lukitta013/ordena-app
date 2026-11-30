@@ -19,7 +19,7 @@ Autor: Lucas Inácio de Carvalho
 - **Arquivo, histórico e busca:** arquivar sem apagar, histórico das ações e busca que aceita erros de digitação.
 - **E-mail → tarefa:** colar um e-mail cria a tarefa com título e prazo.
 - **Mapa:** aba com as tarefas que têm local, sua posição e o raio de cada aviso. Tocar no mapa ou buscar um endereço cria uma tarefa com lembrete naquele lugar; cada tarefa tem rota no Google Maps.
-- **Lembrete por local:** marca um lugar na tarefa e avisa quando você chega perto (com o app aberto).
+- **Lembrete por local:** marca um lugar na tarefa e avisa quando você chega perto, mesmo com o app fechado (geofencing do Android).
 - **Calendário:** sincroniza as tarefas em aberto com o calendário do Android (e com o Google Calendar pela conta Google do aparelho) e transforma eventos do calendário em tarefas.
 - **Agenda:** calendário mensal com setas para voltar e avançar o mês; os dias com tarefa (e com ocorrências das rotinas) ficam marcados e tocar num dia lista as tarefas com prazo nele; tocar numa tarefa abre o detalhe.
 - **Perfil:** foto de perfil pela câmera ou galeria, nome e e-mail editáveis em Ajustes.
@@ -36,7 +36,7 @@ React 19, TypeScript, Vite, Tailwind CSS v4 e Capacitor (Android). Os dados fica
 
 O mapa usa Leaflet com o mapa do OpenStreetMap (sem chave de API) e a busca de endereços do Nominatim; precisa de internet.
 
-Plugins do Capacitor: `@capacitor/camera` (foto de perfil), `@capacitor/geolocation` e `@capacitor/local-notifications` (lembrete por local), `@ebarooni/capacitor-calendar` (calendário do Android), `@capacitor/filesystem` e `@capacitor/share` (abrir anexos). O `AndroidManifest.xml` declara as permissões de localização, notificações, calendário, câmera e microfone; o Android pede cada uma na primeira vez que o recurso é usado.
+Plugins do Capacitor: `@capacitor/camera` (foto de perfil), `@capacitor/geolocation` e `@capacitor/local-notifications` (lembrete por local), `@ebarooni/capacitor-calendar` (calendário do Android), `@capacitor/filesystem` e `@capacitor/share` (abrir anexos). O geofencing com o app fechado é um plugin nativo do próprio app (`android/app/src/main/java/com/interactive/app/geofence`), com o Google Play Services Location. O `AndroidManifest.xml` declara as permissões de localização (inclusive em segundo plano), notificações, calendário, câmera e microfone; o Android pede cada uma na primeira vez que o recurso é usado.
 
 ## Como rodar
 
@@ -91,7 +91,7 @@ O backlog por entrega, como no documento do produto: Sprint 1 (AV1, 30%), Sprint
 
 | ID | História | Estado | No app |
 |----|----------|--------|--------|
-| US06 | Lembretes por localização (GPS/geofencing) | 🟡 Parcial | No detalhe da tarefa, "Lembrete por local" marca o lugar atual pelo GPS com raio de 100, 200 ou 500 m. Ao chegar perto, o app mostra um aviso e uma notificação que abre a tarefa. Agenda › Lembretes por Local lista as tarefas com local e a distância. Funciona com o app aberto; o aviso com o app fechado (geofencing em segundo plano) ainda não existe. |
+| US06 | Lembretes por localização (GPS/geofencing) | ✅ Implementado | No detalhe da tarefa, "Lembrete por local" marca o lugar atual pelo GPS com raio de 100, 200 ou 500 m (ou pelo Mapa). O app registra uma cerca (geofence) no Android para cada tarefa aberta com local: ao chegar perto chega uma notificação mesmo com o app fechado, e tocar nela abre a tarefa. As cercas são refeitas depois de reiniciar o celular. Para isso, a localização precisa estar em "Permitir o tempo todo" (Agenda › Lembretes por Local tem o botão); com o app aberto, o aviso também aparece na tela. A mesma tela lista as tarefas com local e a distância. |
 | US07 | Dependências entre tarefas | ✅ Implementado | No detalhe da tarefa, "Depende de" liga tarefas que precisam vir antes (sem permitir ciclos). A tarefa fica bloqueada (cadeado no cartão) e não pode ser concluída até as dependências estarem concluídas; o detalhe mostra o que ela libera. |
 | US08 | Duplicar tarefas e salvar modelos | ✅ Implementado | Duplicar e "Salvar como modelo" no detalhe da tarefa e em Projetos › Duplicação e Modelos. O modelo guarda título, descrição, categoria, prioridade, esforço, tags, subtarefas, anotações e local; "Usar" cria a tarefa na hora e a tela Nova Tarefa permite começar de um modelo. |
 | US09 | Sincronizar com Google Calendar e calendário do Android | ✅ Implementado | Agenda › Integrações liga a sincronização com o calendário do Android: cada tarefa aberta vira um evento no prazo (com a duração do esforço e aviso 30 min antes), atualizado ao editar e removido ao concluir, arquivar ou excluir. Escolhendo um calendário da conta Google, os eventos aparecem no Google Calendar. No caminho de volta, "Trazer eventos do calendário" lista os eventos dos próximos 30 dias e transforma o escolhido em tarefa. "Adicionar ao calendário" no detalhe da tarefa cria um evento avulso. |

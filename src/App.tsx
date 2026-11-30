@@ -937,7 +937,7 @@ function NativeServices({ onTab }: { onTab: () => void }) {
   // Toque na notificação de lembrete: vai para Tarefas e abre a tarefa
   const openTask = useCallback((id: string) => { onTab(); setFocusTaskId(id); }, [onTab, setFocusTaskId]);
   useNotificationActions(openTask);
-  useLocationReminders();
+  useLocationReminders(openTask);
   useCalendarAutoSync();
   useDeadlineAlerts();
   useTimerAlert();

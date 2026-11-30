@@ -16,6 +16,7 @@ import {
 } from "../nativo/alertasPrazo";
 import { TaskDetailModal } from "./tarefas";
 import { distanceM, fmtDist } from "../nativo/lembretesLocal";
+import { Geofences, isAndroid, useBackgroundStatus } from "../nativo/geofences";
 import {
   isNative, loadCalConfig, saveCalConfig, requestCalendarAccess, listWritableCalendars, syncTasks, removeAllEvents,
   listImportableEvents, markImported, type CalConfig, type CalEvent,
@@ -28,6 +29,33 @@ const smallBtn = "flex items-center gap-1 text-[11px] font-medium px-2.5 py-1.5 
 const smallBtnStyle = { background: "var(--sunken)", color: "var(--accent)", border: "1px solid var(--border)" };
 
 // ── Lembretes por local (US06) ────────────────────────────────────
+// Aviso com o app fechado: precisa da localização "Permitir o tempo todo"
+function BackgroundCard() {
+  const status = useBackgroundStatus();
+  if (!isAndroid()) return <p className="text-[12px] mt-1.5" style={{ color: "var(--tertiary)" }}>No celular Android o aviso chega mesmo com o app fechado.</p>;
+  if (!status) return null;
+  if (status.background) return (
+    <p className="text-[12px] mt-2 flex items-center gap-1.5" style={{ color: "var(--success)" }}>
+      <CheckCircle2 size={13} /> Ativo também com o app fechado.
+    </p>
+  );
+  const ask = () => { Geofences.requestBackground().catch(() => {}); };
+  return (
+    <div className="mt-2 p-2.5 rounded-lg" style={{ background: "var(--sunken)" }}>
+      <p className="text-[12px]" style={{ color: "var(--text)" }}>
+        Para avisar com o app fechado, permita a localização <strong>o tempo todo</strong>.
+        {!status.fine && " Primeiro, permita a localização ao marcar o local numa tarefa."}
+      </p>
+      <p className="text-[11px] mt-1" style={{ color: "var(--tertiary)" }}>Em Permissões › Localização, escolha "Permitir o tempo todo". Sem isso, o aviso funciona só com o app aberto.</p>
+      <button onClick={ask} className={`${smallBtn} mt-2`} style={{ background: "var(--accent)", color: "#fff" }}>
+        <MapPin size={12} /> Permitir o tempo todo
+      </button>
+      <button onClick={() => Geofences.openSettings().catch(() => {})} className="text-[11px] font-semibold mt-1.5 block" style={{ color: "var(--accent)" }}>
+        Não abriu? Abrir as permissões do app
+      </button>
+    </div>
+  );
+}
 export function GpsSection({ isDark }: { isDark: boolean }) {
   const { tasks } = useTasks();
   const [pos, setPos] = useState<Position | null>(null);
@@ -53,9 +81,7 @@ export function GpsSection({ isDark }: { isDark: boolean }) {
           Abra uma tarefa e, em <strong>Lembrete por local</strong>, marque o lugar onde ela deve ser feita.
           Quando você chegar perto, o Ordena avisa com uma notificação.
         </p>
-        <p className="text-[12px] mt-1.5" style={{ color: "var(--tertiary)" }}>
-          O aviso funciona enquanto o app está aberto ou em uso recente.
-        </p>
+        <BackgroundCard />
       </div>
 
       <div className={card} style={cardStyle}>
