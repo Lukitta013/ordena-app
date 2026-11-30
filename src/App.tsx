@@ -7,7 +7,7 @@ import { Camera as CameraPlugin, MediaTypeSelection } from "@capacitor/camera";
 import { loadProfile, saveProfile, initialOf, type Profile } from "./perfil";
 import TarefasHome, { TaskCard, TaskDetailModal } from "./telas/tarefas";
 import {
-  TaskProvider, useTasks, isDone, isOverdue, sameDay,
+  TaskProvider, useTasks, isDone, isOverdue, sameDay, futureOccurrences,
   FALLBACK_CATEGORY, FIXED_STATUSES, type Category, type StatusDef,
 } from "./telas/tarefas/context/TaskContext";
 import AuthFlow from "./telas/login";
@@ -480,8 +480,14 @@ function AgendaScreen({ theme }: { theme: "dark" | "light" }) {
   const [selDate, setSelDate] = useState(() => new Date(now.getFullYear(), now.getMonth(), now.getDate()));
   const year = selDate.getFullYear();
   const month = selDate.getMonth();
+  // Tarefas reais do mês + as próximas ocorrências das rotinas (dias úteis, diárias...), para a agenda mostrar todas
+  const monthEnd = new Date(year, month + 1, 1);
+  const entries = [
+    ...tasks.map(t => ({ t, at: new Date(t.dueDate), repeat: false })),
+    ...tasks.flatMap(t => futureOccurrences(t, monthEnd).map(at => ({ t, at, repeat: true }))),
+  ];
   const taskDays = new Set(
-    tasks.map(t => new Date(t.dueDate))
+    entries.map(e => e.at)
       .filter(d => d.getMonth() === month && d.getFullYear() === year)
       .map(d => d.getDate()),
   );
@@ -492,9 +498,9 @@ function AgendaScreen({ theme }: { theme: "dark" | "light" }) {
     const current = first.getFullYear() === now.getFullYear() && first.getMonth() === now.getMonth();
     setSelDate(current ? new Date(now.getFullYear(), now.getMonth(), now.getDate()) : first);
   };
-  const dayTasks = tasks
-    .filter(t => sameDay(t.dueDate, selDate))
-    .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const dayTasks = entries
+    .filter(e => e.at.toDateString() === selDate.toDateString())
+    .sort((a, b) => a.at.getTime() - b.at.getTime());
 
   if (subPage) return <SubPageView id={subPage} theme={theme} onBack={() => setSubPage(null)} />;
 
@@ -526,17 +532,22 @@ function AgendaScreen({ theme }: { theme: "dark" | "light" }) {
           <p className="text-[13px] mt-1" style={{ color: "var(--sub)" }}>
             Nenhuma tarefa com prazo {isToday ? "hoje" : "neste dia"}.
           </p>
-        ) : dayTasks.map(t => (
-          <button key={t.id} onClick={() => setDetailId(t.id)} className="w-full flex items-center gap-2 py-1.5 text-left">
+        ) : dayTasks.map(({ t, at, repeat }) => (
+          <button key={`${t.id}-${at.getTime()}`} onClick={() => setDetailId(t.id)} className="w-full flex items-center gap-2 py-1.5 text-left">
             <span className="text-[12px] font-mono flex-none" style={{ color: "var(--accent)" }}>
-              {new Date(t.dueDate).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
+              {at.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
             </span>
             <span
-              className="text-[13px] truncate"
-              style={{ color: isDone(t) ? "var(--tertiary)" : "var(--text)", textDecoration: isDone(t) ? "line-through" : "none" }}
+              className="text-[13px] truncate flex-1"
+              style={{ color: isDone(t) && !repeat ? "var(--tertiary)" : "var(--text)", textDecoration: isDone(t) && !repeat ? "line-through" : "none" }}
             >
               {t.title}
             </span>
+            {(repeat || t.recurrence) && (
+              <span className="text-[10px] flex items-center gap-0.5 flex-none" style={{ color: "var(--tertiary)" }}>
+                <Repeat size={10} /> {repeat ? t.recurrence!.freq : "próxima"}
+              </span>
+            )}
           </button>
         ))}
       </div>

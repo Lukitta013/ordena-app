@@ -222,15 +222,32 @@ export function wouldCycle(all: AppTask[], taskId: string, depId: string): boole
 }
 
 // Próximo prazo de uma tarefa recorrente: avança a partir do prazo atual até cair no futuro
+function step(d: Date, freq: Recurrence["freq"]) {
+  if (freq === "Diária") d.setDate(d.getDate() + 1);
+  else if (freq === "Dias úteis") { do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6); }
+  else if (freq === "Semanal") d.setDate(d.getDate() + 7);
+  else d.setMonth(d.getMonth() + 1);
+}
 export function nextDue(dueDate: string, freq: Recurrence["freq"]): string {
   const d = new Date(dueDate);
-  do {
-    if (freq === "Diária") d.setDate(d.getDate() + 1);
-    else if (freq === "Dias úteis") { do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6); }
-    else if (freq === "Semanal") d.setDate(d.getDate() + 7);
-    else d.setMonth(d.getMonth() + 1);
-  } while (d.getTime() <= Date.now());
+  do step(d, freq); while (d.getTime() <= Date.now());
   return toLocalInput(d);
+}
+
+// Próximas ocorrências de uma rotina até "until" (sem contar a atual), para a agenda mostrar todas.
+// Respeita "repetir mais N vezes" e rotina pausada.
+export function futureOccurrences(t: AppTask, until: Date): Date[] {
+  const rec = t.recurrence;
+  if (!rec || rec.paused || isDone(t) || t.archived) return [];
+  const out: Date[] = [];
+  const d = new Date(t.dueDate);
+  const max = rec.left ?? Infinity;
+  while (out.length < max && out.length < 400) {
+    step(d, rec.freq);
+    if (d > until) break;
+    out.push(new Date(d));
+  }
+  return out;
 }
 
 export const freshCopy = (nodes: AppSubtask[]): AppSubtask[] =>
@@ -255,8 +272,14 @@ export const toLocalInput = (d: Date) =>
 
 const TODAY = new Date();
 const fmt = toLocalInput;
-const addH = (h: number) => fmt(new Date(TODAY.getTime() + h * 36e5));
-const addD = (d: number) => fmt(new Date(TODAY.getTime() + d * 864e5));
+// Horário "de gente": hora cheia, entre 8h e 22h (fora disso vai para as 18h do mesmo dia)
+const plausible = (d: Date) => {
+  if (d.getMinutes()) d.setHours(d.getHours() + 1, 0, 0, 0);
+  if (d.getHours() < 8 || d.getHours() > 22) d.setHours(18, 0, 0, 0);
+  return fmt(d);
+};
+const addH = (h: number) => plausible(new Date(TODAY.getTime() + h * 36e5));
+const addD = (d: number) => plausible(new Date(TODAY.getTime() + d * 864e5));
 
 const SEED: AppTask[] = [
   {
@@ -508,7 +531,11 @@ const pendingMock = () => (mockOnce ??= buildMock());
 // original a partir de agora), para o Gantt, a agenda e os alertas mostrarem algo atual
 function refreshSeed(t: AppTask): AppTask {
   const s = SEED.find(x => x.id === t.id);
-  if (!s || isDone(t) || new Date(t.dueDate).getTime() > Date.now()) return t;
+  if (!s || isDone(t)) return t;
+  // horários estranhos de versões anteriores (03:04, 21:04...) também são ajustados
+  const due = new Date(t.dueDate);
+  const odd = due.getMinutes() !== 0 || due.getHours() < 8 || due.getHours() > 22;
+  if (!odd && due.getTime() > Date.now()) return t;
   return { ...t, dueDate: s.dueDate, quadrant: deriveQuadrant(t.priority, s.dueDate) };
 }
 

@@ -910,6 +910,9 @@ export function BackupSection(_: { isDark: boolean }) {
 }
 
 // ── Bem-estar e carga diária (US22) ───────────────────────────────
+type HistPeriod = "1m" | "3m" | "6m";
+const HIST_KEY = "ordena-bemestar-periodo";
+const HIST_PERIODS: [HistPeriod, string, string][] = [["1m", "1 mês", "Último mês"], ["3m", "3 meses", "Últimos 3 meses"], ["6m", "6 meses", "Últimos 6 meses"]];
 const PAUSE_KEY = "ordena-pausa";
 const PAUSE_NOTIF = 909090;
 const CONTINUOUS_LIMIT = 50; // minutos seguidos antes de sugerir pausa
@@ -983,20 +986,27 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
   // Últimos 6 meses: horas registradas e tarefas concluídas por semana, comparadas com a capacidade da semana (5 dias úteis)
   const all = [...tasks, ...archivedTasks];
   const live = liveSessions(sessions, timer);
+  // Período escolhido: 1 mês dia a dia; 3 e 6 meses semana a semana
+  const [histPeriod, setHistPeriodRaw] = useState<HistPeriod>(() => (localStorage.getItem(HIST_KEY) as HistPeriod) || "6m");
+  const setHistPeriod = (p: HistPeriod) => { setHistPeriodRaw(p); setSelWeek(null); localStorage.setItem(HIST_KEY, p); };
+  const daily = histPeriod === "1m";
+  const n = daily ? 30 : histPeriod === "3m" ? 13 : 26;
   const w0 = startOfWeek(today);
-  const hist = Array.from({ length: 26 }, (_, i) => {
-    const a = addDays(w0, (i - 25) * 7);
-    const b = addDays(a, 7);
+  const hist = Array.from({ length: n }, (_, i) => {
+    const a = daily ? addDays(today, i - n + 1) : addDays(w0, (i - n + 1) * 7);
+    const b = addDays(a, daily ? 1 : 7);
     const done = doneIn(all, a, b);
-    return { label: ddmm(a), a, b, horas: +(minutesIn(live, a, b) / 60).toFixed(1), tarefas: done.length, done };
+    return { label: daily && i === n - 1 ? "Hoje" : ddmm(a), a, b, horas: +(minutesIn(live, a, b) / 60).toFixed(1), tarefas: done.length, done };
   });
-  const weekCap = capacity * 5;
+  const weekCap = daily ? capacity : capacity * 5;
   const heavy = hist.filter(h => h.horas > weekCap).length;
-  const avgDay = hist.reduce((s, h) => s + h.horas, 0) / (26 * 5);
+  const workDays = daily ? hist.filter(h => h.a.getDay() % 6 !== 0).length : n * 5;
+  const avgDay = hist.reduce((s, h) => s + h.horas, 0) / Math.max(1, workDays);
   const dayLoad = Array(7).fill(0) as number[];
   live.filter(x => new Date(x.start) >= hist[0].a).forEach(x => { dayLoad[new Date(x.start).getDay()] += (new Date(x.end).getTime() - new Date(x.start).getTime()) / 36e5; });
   const heaviestDay = dayLoad.indexOf(Math.max(...dayLoad));
   const [selWeek, setSelWeek] = useState<string | null>(null);
+  const histTitle = HIST_PERIODS.find(([k]) => k === histPeriod)![2];
   const weekItems = (l: string): DetailItem[] => {
     const h = hist.find(x => x.label === l);
     if (!h) return [];
@@ -1116,10 +1126,17 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
         {selDay && <DetailPanel key={selDay} label={selDay} items={itemsOf(selDay)} onClose={() => setSelDay(null)} />}
       </Card>
 
-      <Card title="Últimos 6 meses" sub={`Horas registradas por semana; a linha é a sua capacidade semanal (${weekCap}h em 5 dias). Toque numa semana para ver as tarefas.`}>
+      <Card title={histTitle} sub={daily
+        ? `Horas registradas por dia; a linha é a sua capacidade (${weekCap}h). Toque num dia para ver as tarefas.`
+        : `Horas registradas por semana; a linha é a sua capacidade semanal (${weekCap}h em 5 dias). Toque numa semana para ver as tarefas.`}>
+        <div className="grid grid-cols-3 gap-1.5 mb-3">
+          {HIST_PERIODS.map(([k, l]) => (
+            <button key={k} onClick={() => setHistPeriod(k)} className="text-[12px] font-medium py-1.5 rounded-full" style={chipStyle(histPeriod === k)}>{l}</button>
+          ))}
+        </div>
         <div className="grid grid-cols-3 gap-2 mb-2">
           <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Média por dia útil</p><p className="text-base font-bold" style={{ color: "var(--accent)" }}>{fmtMinutes(avgDay * 60)}</p></div>
-          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Semanas acima</p><p className="text-base font-bold" style={{ color: heavy ? "var(--critical)" : "var(--success)" }}>{heavy} de 26</p></div>
+          <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>{daily ? "Dias acima" : "Semanas acima"}</p><p className="text-base font-bold" style={{ color: heavy ? "var(--critical)" : "var(--success)" }}>{heavy} de {n}</p></div>
           <div><p className="text-[10px]" style={{ color: "var(--sub)" }}>Dia mais pesado</p><p className="text-base font-bold" style={{ color: "var(--warning)" }}>{dayLoad[heaviestDay] ? WEEKDAYS[heaviestDay] : "—"}</p></div>
         </div>
         <TapArea labels={hist.map(h => h.label)} onPick={setSelWeek}>
@@ -1136,7 +1153,7 @@ export function BurnoutSection({ isDark }: { isDark: boolean }) {
             </BarChart>
           </ResponsiveContainer>
         </TapArea>
-        {selWeek && <DetailPanel key={selWeek} label={`Semana de ${selWeek}`} items={weekItems(selWeek)} onClose={() => setSelWeek(null)} />}
+        {selWeek && <DetailPanel key={selWeek} label={daily ? selWeek : `Semana de ${selWeek}`} items={weekItems(selWeek)} onClose={() => setSelWeek(null)} />}
       </Card>
     </div>
   );
